@@ -1,0 +1,23 @@
+name: release
+on:
+  push: { tags: ["v*"] }
+permissions: { contents: write }
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: check VERSION matches the tag
+        run: test "v$(cat VERSION)" = "${GITHUB_REF_NAME}"
+      - name: build tarball + checksums
+        run: |
+          v="${GITHUB_REF_NAME}"
+          git archive --format=tar.gz --prefix="cmdpost-$v/" -o "cmdpost-$v.tar.gz" HEAD
+          cp install.sh windows/install.ps1 .
+          sha256sum "cmdpost-$v.tar.gz" install.sh install.ps1 > SHA256SUMS
+          cat SHA256SUMS
+      - name: publish
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release create "${GITHUB_REF_NAME}" "cmdpost-${GITHUB_REF_NAME}.tar.gz" install.sh install.ps1 SHA256SUMS \
+            --title "cmdpost ${GITHUB_REF_NAME}" --generate-notes

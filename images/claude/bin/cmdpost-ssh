@@ -1,0 +1,28 @@
+#!/bin/sh
+# Short-lived SSH certificate from the warden (valid until the session ends).
+#   cmdpost-ssh [principal ...]     then:  ssh <principal>@<host>
+# Targets must trust the box CA once:  `cmdpost ssh-ca` on the host prints the line to add.
+set -eu
+W="${CMDPOST_WARDEN_URL:-http://warden:8090}"
+D="$HOME/.ssh"; K="$D/cmdpost_ed25519"
+mkdir -p "$D"; chmod 700 "$D"
+# New key pair per certificate: nothing long-lived is ever stored.
+rm -f "$K" "$K.pub" "$K-cert.pub"
+ssh-keygen -q -t ed25519 -N '' -C "cmdpost-agent" -f "$K"
+if [ $# -gt 0 ]; then p=$(printf '%s\n' "$@" | jq -R . | jq -s .); else p=null; fi
+resp=$(jq -n --arg k "$(cat "$K.pub")" --argjson p "$p" '{pubkey: $k} + (if $p then {principals: $p} else {} end)' \
+  | curl -sS -X POST -H 'Content-Type: application/json' --data-binary @- "$W/ssh/sign")
+cert=$(printf '%s' "$resp" | jq -r '.cert // empty')
+if [ -z "$cert" ]; then
+  rm -f "$K" "$K.pub"
+  echo "cmdpost-ssh: $(printf '%s' "$resp" | jq -r '.error // .')" >&2; exit 1
+fi
+printf '%s\n' "$cert" > "$K-cert.pub"
+grep -q 'cmdpost_ed25519' "$D/config" 2>/dev/null || cat >> "$D/config" <<CFG
+Host *
+  IdentityFile $K
+  CertificateFile $K-cert.pub
+  StrictHostKeyChecking accept-new
+CFG
+chmod 600 "$D/config"
+ssh-keygen -Lf "$K-cert.pub" | grep -A1 -E '^ +(Valid|Principals):' | grep -v '^--'

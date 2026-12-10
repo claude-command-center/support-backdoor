@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+# cmdpost - manage a cmdpost box (host side).
+set -euo pipefail
+
+DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+ENV_FILE="$DIR/.env"
+VERSION="$(cat "$DIR/VERSION" 2>/dev/null || echo dev)"
+cd "$DIR"
+
+c_bold=$'\e[1m'; c_dim=$'\e[2m'; c_red=$'\e[31m'; c_grn=$'\e[32m'; c_amb=$'\e[33m'; c_off=$'\e[0m'
+[ -t 1 ] || { c_bold=; c_dim=; c_red=; c_grn=; c_amb=; c_off=; }
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '%s✔%s %s\n' "$c_grn" "$c_off" "$*"; }
+warn() { printf '%s!%s %s\n' "$c_amb" "$c_off" "$*" >&2; }
+die()  { printf '%s✘%s %s\n' "$c_red" "$c_off" "$*" >&2; exit 1; }
+
+need_env() { [ -f "$ENV_FILE" ] || die "no .env in $DIR (run install.sh or copy .env.example)"; }
+envget() { grep -E "^$1=" "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- || true; }
+envset() {
+  local k="$1" v="$2"
+  if grep -qE "^$k=" "$ENV_FILE"; then
+    local tmp; tmp="$(mktemp)"
+    awk -v k="$k" -v v="$v" 'BEGIN{FS=OFS="="} $1==k {print k "=" v; next} {print}' "$ENV_FILE" > "$tmp"
+    cat "$tmp" > "$ENV_FILE"; rm -f "$tmp"
+  else
+    printf '%s=%s\n' "$k" "$v" >> "$ENV_FILE"
+  fi
+  chmod 600 "$ENV_FILE"
+}
+
+dc() { docker compose --project-directory "$DIR" --env-file "$ENV_FILE" "$@"; }
+warden() { dc exec -T warden python3 /app/warden.py ctl "$@"; }
+
+render_serve() {
+  mkdir -p "$DIR/state"
+  local edge; edge="$(envget CMDPOST_EDGE_PREFIX)"; edge="${edge:-172.29.10}"
+  sed "s/__EDGE__/$edge/g" "$DIR/tailscale/serve.json.tmpl" > "$DIR/state/serve.json"
+}
+
+ts_json() { dc exec -T tailscale tailscale status --json 2>/dev/null || echo '{}'; }
+ts_host() { ts_json | jq -r '.Self.DNSName // empty' | sed 's/\.$//'; }
+
+cmd_up() {
+  need_env
+  render_serve
+  say "${c_bold}Building and starting $(envget CMDPOST_NAME)…${c_off}"
+  dc up -d --build --remove-orphans
+  say "Waiting for Tailscale…"
+  local state=""
+  for _ in $(seq 1 60); do
+    state="$(ts_json | jq -r '.BackendState // empty')"
+    [ "$state" = "Running" ] && break
+    if [ "$state" = "NeedsLogin" ] && [ -z "$(envget TS_AUTHKEY)" ]; then
+      warn "Tailscale needs a login and there is no TS_AUTHKEY. Either set one in .env and run 'cmdpost up',"
+      warn "or open the login URL from: cmdpost logs tailscale"
+      break
+    fi
+    sleep 2
+  done
+  if [ "$state" = "Running" ]; then
+    local host; host="$(ts_host)"
+    warden set-host "$host" >/dev/null
+    if [ -n "$(envget TS_AUTHKEY)" ]; then envset TS_AUTHKEY ""; ok "auth key removed from .env (the box is on the tailnet)"; fi
+    ok "on the tailnet as $host"
+  fi
+  cmd_url
+  if ! claude_logged_in; then
+    warn "Claude is not signed in yet: run ${c_bold}cmdpost login${c_off}"
+  fi
+}
+
+claude_logged_in() { dc exec -T claude claude auth status --json 2>/dev/null | jq -e '.loggedIn == true' >/dev/null 2>&1; }
+
+cmd_url() {
+  local host; host="$(ts_host)"
+  [ -n "$host" ] || { warn "not on the tailnet yet"; return 0; }
+  say ""
+  say "  Warden (start/stop sessions):  ${c_bold}https://$host:8443${c_off}"
+  say "  Browser (noVNC):               ${c_bold}https://$host${c_off}   ${c_dim}(VNC password: cmdpost vnc-password)${c_off}"
+  say "  Claude app session name:       ${c_bold}$(envget CMDPOST_NAME)${c_off}"
+  say ""
+}
+
+cmd_status() {
+  need_env
+  dc ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}'
+  say ""
+  local ts; ts="$(ts_json | jq -r '.BackendState // "down"')"
+  say "Tailscale:  $ts $(ts_host)"
+  if claude_logged_in; then say "Claude:     signed in"; else say "Claude:     ${c_amb}not signed in${c_off} (cmdpost login)"; fi
+  say "Session:    $(warden status 2>/dev/null | jq -r 'if .active then "ACTIVE, \(.seconds_left/60|floor) min left (by \(.by))" else "closed" end' || echo unknown)"
+  say "Add-ons:    $(envget CMDPOST_ADDONS | sed 's/^$/(none)/')"
+}
+
+cmd_login() {
+  need_env
+  say "Sign in with the company's Claude account. Open the URL it prints, then paste the code back."
+  dc exec -it claude claude auth login "$@"
+  ok "signed in; Remote Control starts within a few seconds as \"$(envget CMDPOST_NAME)\""
+}
+
+cmd_session() {
+  need_env
+  case "${1:-status}" in
+    start) shift; local h="${1:-}"; if [ -n "$h" ]; then warden start --hours "$h" --by "$(whoami)"; else warden start --by "$(whoami)"; fi ;;
+    stop) warden stop ;;
+    status) warden status ;;
+    *) die "usage: cmdpost session [start [hours]|stop|status]" ;;
+  esac
+}
+
+addon_list() { find "$DIR/addons" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort; }
+addon_desc() { sed -n 's/^description: *//p' "$DIR/addons/$1/addon.yml" 2>/dev/null | head -1; }
+
+cmd_addons() {
+  local installed; installed=",$(envget CMDPOST_ADDONS),"
+  for a in $(addon_list); do
+    local mark="  "; [[ "$installed" == *",$a,"* ]] && mark="${c_grn}✔${c_off} "
+    printf '%s%-14s %s\n' "$mark" "$a" "$(addon_desc "$a")"
+  done
+}
+
+cmd_add() {
+  need_env
+  [ $# -gt 0 ] || die "usage: cmdpost add <addon> [...]"
+  local cur; cur="$(envget CMDPOST_ADDONS)"
+  for a in "$@"; do
+    [ -f "$DIR/addons/$a/install.sh" ] || die "unknown add-on '$a' (see: cmdpost addons)"
+    [[ ",$cur," == *",$a,"* ]] || cur="${cur:+$cur,}$a"
+  done
+  envset CMDPOST_ADDONS "$cur"
+  dc up -d --build claude
+  ok "add-ons: $cur"
+}
+
+cmd_remove() {
+  need_env
+  local cur; cur=",$(envget CMDPOST_ADDONS),"
+  for a in "$@"; do cur="${cur//,$a,/,}"; done
+  cur="${cur#,}"; cur="${cur%,}"
+  envset CMDPOST_ADDONS "$cur"
+  dc up -d --build claude
+  ok "add-ons: ${cur:-(none)}"
+}
+
+cmd_ssh_ca() {
+  need_env
+  local ca; ca="$(warden ca)"
+  say "$ca"
+  say ""
+  say "${c_dim}On each target host (as root), trust this box for short-lived certificates:${c_off}"
+  say "  echo '$ca' > /etc/ssh/cmdpost_ca.pub"
+  say "  echo 'TrustedUserCAKeys /etc/ssh/cmdpost_ca.pub' >> /etc/ssh/sshd_config && systemctl reload ssh"
+  say "${c_dim}Principals the box may request: $(envget CMDPOST_SSH_PRINCIPALS | sed 's/^$/(none: set CMDPOST_SSH_PRINCIPALS)/')${c_off}"
+}
+
+cmd_update() {
+  local ver="${1:-latest}"
+  exec "$DIR/install.sh" --update --dir "$DIR" --version "$ver"
+}
+
+cmd_uninstall() {
+  local wipe=0; [ "${1:-}" = "--wipe" ] && wipe=1
+  if [ $wipe -eq 1 ]; then
+    read -r -p "Delete the box, its volumes (Claude login, audit log, SSH CA) and $DIR? [y/N] " a
+    [ "$a" = "y" ] || die "cancelled"
+    dc down -v --rmi local || true
+    rm -f /usr/local/bin/cmdpost
+    rm -rf "$DIR"
+    ok "removed. Also remove the machine from your Tailscale admin console."
+  else
+    dc down
+    ok "stopped (data kept). 'cmdpost uninstall --wipe' removes everything."
+  fi
+}
+
+cmd_doctor() {
+  local bad=0
+  command -v docker >/dev/null && ok "docker $(docker version --format '{{.Server.Version}}' 2>/dev/null)" || { warn "docker missing"; bad=1; }
+  docker compose version >/dev/null 2>&1 && ok "docker compose" || { warn "docker compose plugin missing"; bad=1; }
+  command -v jq >/dev/null && ok "jq" || { warn "jq missing"; bad=1; }
+  [ -f "$ENV_FILE" ] && ok ".env present" || { warn ".env missing"; bad=1; }
+  if [ -f "$ENV_FILE" ]; then
+    [ "$(stat -c %a "$ENV_FILE")" = "600" ] && ok ".env is 600" || warn ".env permissions are $(stat -c %a "$ENV_FILE"), should be 600"
+    [ -n "$(envget CMDPOST_ADMINS)" ] && ok "admins: $(envget CMDPOST_ADMINS)" || { warn "CMDPOST_ADMINS empty: nobody can open sessions"; bad=1; }
+    local e a; e="$(envget CMDPOST_EDGE_PREFIX)"; a="$(envget CMDPOST_AGENT_PREFIX)"
+    for p in "${e:-172.29.10}" "${a:-172.29.20}"; do
+      local routes; routes="$(ip route 2>/dev/null | grep -v -e docker -e br- || true)"
+      if [[ $'\n'"$routes" == *$'\n'"$p."* ]]; then warn "subnet $p.0/24 overlaps a host route: change it in .env"; bad=1; fi
+    done
+  fi
+  return $bad
+}
+
+usage() {
+  cat <<EOF
+${c_bold}cmdpost${c_off} $VERSION - a command post you control from the Claude app
+
+  up                     build/start the box (first run joins the tailnet)
+  down | restart         stop / restart all services
+  status                 services, tailnet, Claude login, session, add-ons
+  url                    warden + browser URLs on the tailnet
+  login | logout         sign the Claude CLI in/out (company account)
+  session [start [h]|stop|status]   open/close a work session from the host
+  addons                 list add-ons (✔ = installed)
+  add <a..> | remove <a..>          install/remove add-ons (rebuilds Claude)
+  ssh-ca                 box CA public key + how targets trust it
+  audit [-n N]           last audit log lines
+  vnc-password           show the noVNC password
+  logs [service]         follow logs
+  shell                  bash inside the Claude container
+  update [version]       update to a release (default latest), keeps .env and data
+  doctor                 check the host
+  uninstall [--wipe]     stop (or remove everything)
+EOF
+}
+
+main() {
+  local cmd="${1:-help}"; shift || true
+  case "$cmd" in
+    up) cmd_up ;;
+    down) need_env; dc down ;;
+    restart) need_env; dc restart ;;
+    status) cmd_status ;;
+    url) need_env; cmd_url ;;
+    login) cmd_login "$@" ;;
+    logout) need_env; dc exec -T claude claude auth logout ;;
+    session) cmd_session "$@" ;;
+    addons) cmd_addons ;;
+    add) cmd_add "$@" ;;
+    remove) cmd_remove "$@" ;;
+    ssh-ca) cmd_ssh_ca ;;
+    audit) need_env; warden audit "$@" ;;
+    vnc-password) need_env; envget CMDPOST_VNC_PASSWORD ;;
+    logs) need_env; dc logs -f --tail 100 "$@" ;;
+    shell) need_env; dc exec -it claude bash ;;
+    update) cmd_update "$@" ;;
+    doctor) cmd_doctor ;;
+    uninstall) need_env; cmd_uninstall "$@" ;;
+    version|--version|-v) say "$VERSION" ;;
+    help|-h|--help) usage ;;
+    *) usage; exit 2 ;;
+  esac
+}
+main "$@"

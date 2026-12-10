@@ -1,0 +1,19 @@
+#!/bin/sh
+# Session state for Claude.  cmdpost-session [status|request "why you need it"|wait [minutes]]
+W="${CMDPOST_WARDEN_URL:-http://warden:8090}"
+case "${1:-status}" in
+  status)
+    curl -fsS "$W/state" | jq '{active, seconds_left, by, browser_url, warden_url, ssh_principals}' ;;
+  request)
+    shift
+    jq -n --arg r "$*" '{reason: $r}' | curl -fsS -X POST -H 'Content-Type: application/json' --data-binary @- "$W/session/request" | jq . ;;
+  wait)
+    # Wait until the human starts a session (default 15 min).
+    end=$(( $(date +%s) + ${2:-15} * 60 ))
+    while [ "$(date +%s)" -lt "$end" ]; do
+      if curl -fsS "$W/state" | jq -e .active >/dev/null; then echo "session active"; exit 0; fi
+      sleep 10
+    done
+    echo "no session yet"; exit 1 ;;
+  *) echo "usage: cmdpost-session [status|request <reason>|wait [minutes]]" >&2; exit 2 ;;
+esac

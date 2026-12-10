@@ -1,0 +1,23 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      { "matcher": "*", "hooks": [ { "type": "command", "command": "/opt/cmdpost/hooks/audit.sh tool_use", "timeout": 5 } ] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "/opt/cmdpost/hooks/audit.sh prompt", "timeout": 5 } ] }
+    ],
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "/opt/cmdpost/hooks/audit.sh session_start", "timeout": 5 } ] }
+    ]
+  },
+  "permissions": {
+    "deny": [
+      "Read(~/.claude/.credentials.json)",
+      "Edit(//etc/claude-code/**)",
+      "Edit(//opt/cmdpost/**)"
+    ]
+  },
+  "enableAllProjectMcpServers": true,
+  "includeCoAuthoredBy": false,
+  "cleanupPeriodDays": 30
+}

@@ -1,0 +1,2 @@
+.aws/sso/cache
+.aws/cli/cache

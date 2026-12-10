@@ -1,0 +1,27 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env: { GITHUB_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+      - name: shellcheck
+        run: |
+          sudo apt-get install -y shellcheck
+          shellcheck --severity=warning cmdpost install.sh images/*/entrypoint.sh images/claude/bin/* images/claude/hooks/* addons/*/install.sh
+      - name: warden tests
+        run: python3 -m unittest discover -s tests -v
+      - name: compose config
+        run: |
+          cp .env.example .env && sed -i 's/^CMDPOST_VNC_PASSWORD=.*/CMDPOST_VNC_PASSWORD=ci/' .env
+          mkdir -p state && sed 's/__EDGE__/172.29.10/' tailscale/serve.json.tmpl > state/serve.json && jq . state/serve.json >/dev/null
+          docker compose config -q
+      - name: build images
+        run: CMDPOST_ADDONS=network docker compose build

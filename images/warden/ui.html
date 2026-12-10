@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cmdpost warden</title>
+<style>
+  :root { color-scheme: light dark; --ink:#0b1626; --acc:#f5a524; --ok:#1f9d55; --bad:#c0392b; }
+  body { font: 16px/1.45 system-ui, -apple-system, Segoe UI, sans-serif; margin: 0; padding: 20px; max-width: 520px; margin-inline: auto; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .muted { opacity: .7; font-size: 14px; }
+  .card { border: 1px solid #8884; border-radius: 12px; padding: 16px; margin: 14px 0; }
+  .big { font-size: 28px; font-weight: 700; }
+  .on { color: var(--ok); } .off { color: var(--bad); }
+  button, select, a.btn { font: inherit; padding: 12px 16px; border-radius: 10px; border: 0; cursor: pointer; }
+  button.primary, a.btn { background: var(--acc); color: var(--ink); font-weight: 600; text-decoration: none; display: inline-block; }
+  button.ghost { background: #8882; color: inherit; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .req { background: #f5a52422; border-left: 4px solid var(--acc); padding: 10px 12px; border-radius: 8px; }
+  code { font-size: 13px; }
+</style>
+</head>
+<body>
+<h1 id="name">cmdpost</h1>
+<div class="muted" id="you"></div>
+
+<div class="card">
+  <div class="muted">Session</div>
+  <div class="big" id="status">…</div>
+  <div class="muted" id="detail"></div>
+</div>
+
+<div class="card req" id="req" hidden>
+  <strong>Claude is asking for a session</strong>
+  <div id="reqText"></div>
+  <div class="row" style="margin-top:8px"><button class="ghost" id="dismiss">Dismiss</button></div>
+</div>
+
+<div class="card">
+  <div class="row">
+    <select id="hours"></select>
+    <button class="primary" id="start">Start session</button>
+    <button class="ghost" id="stop">End now</button>
+  </div>
+  <p class="muted">Starting a session opens a fresh browser (empty profile) and lets Claude get short-lived SSH certificates.
+  When it ends, the browser and every login in it are wiped.</p>
+</div>
+
+<div class="card">
+  <a class="btn" id="browser" href="#" target="_blank" rel="noopener">Open the browser</a>
+  <p class="muted">Sign in yourself (SSO / Microsoft Authenticator), then tell Claude "done" so it continues in the same browser.</p>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let state = null;
+function fmt(s) { const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60); return (h ? h + " h " : "") + m + " min"; }
+async function call(path, body) {
+  const r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-Cmdpost": "1" }, body: JSON.stringify(body) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.status);
+  return j;
+}
+function render(s) {
+  state = s;
+  $("name").textContent = s.name;
+  $("you").textContent = s.you ? "Signed in as " + s.you : "";
+  $("status").textContent = s.active ? "Active" : "Closed";
+  $("status").className = "big " + (s.active ? "on" : "off");
+  $("detail").textContent = s.active ? fmt(s.seconds_left) + " left · opened by " + s.by : "Nothing can sign in or get SSH access.";
+  $("req").hidden = !s.request;
+  if (s.request) $("reqText").textContent = s.request.reason || "(no reason given)";
+  const sel = $("hours");
+  if (!sel.options.length) {
+    for (const h of [0.5, 1, 2, 3, 4, 6, 8].filter((h) => h <= s.max_hours)) sel.add(new Option(h + " h", h));
+    sel.value = s.max_hours;
+    if (sel.value === "") sel.selectedIndex = sel.options.length - 1;
+  }
+  $("browser").href = s.browser_url || "#";
+}
+async function refresh() { try { render(await call("api/state")); } catch (e) { $("status").textContent = e.message; } }
+$("start").onclick = async () => render(await call("api/session/start", { hours: Number($("hours").value) }));
+$("stop").onclick = async () => render(await call("api/session/stop", {}));
+$("dismiss").onclick = async () => render(await call("api/request/dismiss", {}));
+refresh(); setInterval(refresh, 10000);
+</script>
+</body>
+</html>

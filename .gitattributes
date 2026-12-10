@@ -1,0 +1,7 @@
+*.sh text eol=lf
+cmdpost text eol=lf
+images/** text eol=lf
+*.ps1 text eol=crlf
+.github export-ignore
+tests export-ignore
+.pre-commit-config.yaml export-ignore
