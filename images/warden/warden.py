@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """cmdpost warden: the only component that can open a work session.
 
-Two HTTP listeners, on two different Docker networks:
+Three HTTP listeners, on two different Docker networks:
 
 * human API  (edge network)  - reached only through `tailscale serve`, which adds the
   caller's Tailscale identity (Tailscale-User-Login). Starts/stops sessions.
 * agent API  (agent network) - reached by the Claude container. Can read the state,
   ask a human for a session, get short-lived SSH certificates while a session is
   active, and append to the audit log. It can never start a session.
+* noVNC gate (edge network)  - reached only through `tailscale serve` on :443. Lets an admin
+  (same Tailscale identity check as the human API) see the shared browser while a session
+  is active, proxying HTTP and the VNC WebSocket to the browser container. No VNC password.
 
 State lives in a tmpfs volume shared read-only with the browser and Claude containers
 (session.json). Persistent data (SSH CA, audit log) lives in /data, mounted only here.
@@ -19,6 +22,8 @@ import fcntl
 import json
 import os
 import re
+import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -44,6 +49,8 @@ PRINCIPALS = [p.strip() for p in os.environ.get("CMDPOST_SSH_PRINCIPALS", "").sp
 PROXY_IP = os.environ.get("WARDEN_PROXY_IP", "")  # tailscale container on the edge network
 HUMAN_BIND = os.environ.get("WARDEN_HUMAN_BIND", "127.0.0.1:8091")
 AGENT_BIND = os.environ.get("WARDEN_AGENT_BIND", "127.0.0.1:8090")
+VNC_BIND = os.environ.get("WARDEN_VNC_BIND", "")            # noVNC gate (edge network)
+VNC_UPSTREAM = os.environ.get("WARDEN_VNC_UPSTREAM", "")    # browser websockify host:port
 BROWSER_PORT = os.environ.get("CMDPOST_BROWSER_PORT", "443")
 WARDEN_PORT = os.environ.get("CMDPOST_WARDEN_PORT", "8443")
 
@@ -220,20 +227,30 @@ class Base(BaseHTTPRequestHandler):
         return json.loads(raw or b"{}")
 
 
+def tailnet_identity(handler):
+    """Identity = Tailscale-User-Login header, only trusted from the tailscale proxy."""
+    if PROXY_IP and handler.client_address[0] != PROXY_IP:
+        return None, "not from the tailnet proxy"
+    user = (handler.headers.get("Tailscale-User-Login") or "").strip().lower()
+    if not user:
+        return None, "no Tailscale identity (tagged devices cannot open sessions)"
+    if not ADMINS:
+        return None, "no admins configured (CMDPOST_ADMINS)"
+    if user not in ADMINS:
+        return None, f"{user} is not an admin of this box"
+    return user, None
+
+
+def session_active():
+    st = read_state()
+    return bool(st["active"]) and not expire_if_due(st)
+
+
 class HumanHandler(Base):
-    """Behind tailscale serve. Identity = Tailscale-User-Login header, only trusted from the proxy."""
+    """Behind tailscale serve on :8443."""
 
     def identity(self):
-        if PROXY_IP and self.client_address[0] != PROXY_IP:
-            return None, "not from the tailnet proxy"
-        user = (self.headers.get("Tailscale-User-Login") or "").strip().lower()
-        if not user:
-            return None, "no Tailscale identity (tagged devices cannot open sessions)"
-        if not ADMINS:
-            return None, "no admins configured (CMDPOST_ADMINS)"
-        if user not in ADMINS:
-            return None, f"{user} is not an admin of this box"
-        return user, None
+        return tailnet_identity(self)
 
     def remember_host(self):
         host = (self.headers.get("Host") or "").split(":")[0]
@@ -289,6 +306,98 @@ class HumanHandler(Base):
                 write_state(st)
             return self.send_json(200, public_view(st))
         self.send_json(404, {"error": "not found"})
+
+
+class VncGate(Base):
+    """Behind tailscale serve on :443: admin + active session, then a raw proxy to noVNC.
+
+    Every request is checked. Plain HTTP requests are sent upstream with `Connection: close`
+    so a kept-alive connection can never carry a later, unchecked request. The WebSocket is
+    piped both ways and cut as soon as the session ends.
+    """
+
+    def deny(self, code, title, text):
+        st = read_state()
+        url = public_view(st)["warden_url"] or f"port {WARDEN_PORT}"
+        link = f'<a href="{url}">{url}</a>' if url.startswith("https://") else url
+        body = (f"<!doctype html><meta name=viewport content='width=device-width'><title>{title}</title>"
+                f"<body style='font:16px system-ui;margin:2em;max-width:36em'><h2>{title}</h2>"
+                f"<p>{text}</p><p>Warden: {link}</p>").encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def gate(self):
+        user, err = tailnet_identity(self)
+        if err:
+            audit("gate", "vnc_denied", reason=err)
+            self.deny(403, "Not allowed", err)
+            return None
+        if not session_active():
+            self.deny(423, "No active session", "Open the warden page and press <b>Start session</b>, then reload.")
+            return None
+        return user
+
+    def handle_any(self):
+        self.close_connection = True
+        user = self.gate()
+        if not user:
+            return
+        if self.command == "GET" and self.path == "/":
+            self.send_response(302)
+            self.send_header("Location", "/vnc.html?autoconnect=true&resize=scale&reconnect=true")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        upgrade = "websocket" in (self.headers.get("Upgrade") or "").lower()
+        host, port = VNC_UPSTREAM.rsplit(":", 1)
+        try:
+            up = socket.create_connection((host, int(port)), timeout=10)
+        except OSError as e:
+            return self.deny(502, "Browser not reachable", str(e))
+        drop = {"connection", "keep-alive", "proxy-connection"} if not upgrade else set()
+        lines = [f"{self.command} {self.path} HTTP/1.1"]
+        for k, v in self.headers.items():
+            if k.lower() in drop or k.lower().startswith("tailscale-"):
+                continue
+            lines.append(f"{k}: {v}")
+        if not upgrade:
+            lines.append("Connection: close")
+        up.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+        n = int(self.headers.get("Content-Length") or 0)
+        if n:
+            up.sendall(self.rfile.read(min(n, 1024 * 1024)))
+        if upgrade:
+            audit("gate", "vnc_open", by=user)
+        self.pipe(up, watch_session=upgrade)
+        if upgrade:
+            audit("gate", "vnc_closed", by=user)
+
+    def pipe(self, up, watch_session):
+        down = self.connection
+        up.settimeout(None)
+        last = time.time()
+        try:
+            while True:
+                r, _, _ = select.select([down, up], [], [], 2)
+                for s_ in r:
+                    data = s_.recv(65536)
+                    if not data:
+                        return
+                    (up if s_ is down else down).sendall(data)
+                if watch_session and time.time() - last > 3:
+                    last = time.time()
+                    if not session_active():
+                        return
+        except OSError:
+            return
+        finally:
+            up.close()
+
+    do_GET = do_POST = do_HEAD = handle_any
 
 
 class AgentHandler(Base):
@@ -366,6 +475,8 @@ def main_server():
     audit("warden", "warden_start", admins=sorted(ADMINS), ttl_hours=TTL_HOURS, principals=PRINCIPALS)
     serve(HUMAN_BIND, HumanHandler)
     serve(AGENT_BIND, AgentHandler)
+    if VNC_BIND and VNC_UPSTREAM:
+        serve(VNC_BIND, VncGate)
     reaper()
 
 

@@ -2,8 +2,8 @@
 
 | Service | Network | Purpose |
 |---|---|---|
-| `tailscale` | shares the browser netns | The only way in. Uses `tailscale serve` to publish :443 (noVNC) and :8443 (warden) over HTTPS on the tailnet. Runs in userspace mode, with no `NET_ADMIN`. |
-| `browser` | edge (.2) + agent (.2), owns the netns | Xvfb + Chromium + x11vnc (localhost) + websockify/noVNC (localhost:6080). A `socat` relay exposes CDP **only** on the agent-network address. Chromium runs only during a session, with a fresh profile in tmpfs. |
+| `tailscale` | shares the browser netns | The only way in. Uses `tailscale serve` to publish :443 (noVNC through the warden gate) and :8443 (warden) over HTTPS on the tailnet. Runs in userspace mode, with no `NET_ADMIN`. |
+| `browser` | edge (.2) + agent (.2), owns the netns | Xvfb + Chromium + x11vnc (localhost) + websockify/noVNC (edge address :6080, reached only by the warden gate). A `socat` relay exposes CDP **only** on the agent-network address. Chromium runs only during a session, with a fresh profile in tmpfs. |
 | `warden` | edge (.3) + agent (.3) | Session gate, SSH CA and audit log. Its human API listens only on the edge network and accepts requests only from the tailscale proxy, with a `Tailscale-User-Login` that is in `CMDPOST_ADMINS`. Its agent API listens only on the agent network. |
 | `claude` | agent (.4) | Claude Code + `claude remote-control` in tmux, Playwright MCP (CDP), helpers `cmdpost-session` / `cmdpost-ssh`, audit hooks in managed settings, and add-ons. |
 
@@ -37,6 +37,8 @@ networks.
   The browser profile and SSH certificate expiry are enforced outside it.
 - Chromium runs with `--no-sandbox` by default (the container is the sandbox). Set
   `CMDPOST_BROWSER_NO_SANDBOX=0` if your Docker seccomp profile allows Chrome's sandbox.
-- The noVNC password is a second lock only. The real gate is Tailscale.
+- noVNC has no password. Port 443 goes through the warden gate, which checks the Tailscale identity
+  against `CMDPOST_ADMINS` and requires an active session (the same check as the warden page), and
+  audits who opened the browser. The WebSocket is cut when the session ends.
 - The Claude login (`cmdpost login`) persists until `cmdpost logout`, so the box stays reachable from the app.
   Revoke it from your Claude organisation if the box is lost.

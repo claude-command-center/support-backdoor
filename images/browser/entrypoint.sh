@@ -25,11 +25,11 @@ Xvfb :1 -screen 0 "${W}x${H}x24" -nolisten tcp &
 sleep 1
 openbox >/dev/null 2>&1 &
 
-VNCPASS=/tmp/vncpass
-x11vnc -storepasswd "${CMDPOST_VNC_PASSWORD:?set CMDPOST_VNC_PASSWORD}" "$VNCPASS" >/dev/null 2>&1
-x11vnc -display :1 -rfbauth "$VNCPASS" -localhost -forever -shared -quiet -noxdamage -rfbport 5900 >/dev/null 2>&1 &
-# noVNC for the human, only on localhost: tailscale serve publishes it over HTTPS on the tailnet.
-websockify --web /usr/share/novnc 127.0.0.1:6080 127.0.0.1:5900 >/dev/null 2>&1 &
+EDGE_IP="${CMDPOST_BROWSER_EDGE_IP:?set CMDPOST_BROWSER_EDGE_IP}"
+# No VNC password: x11vnc listens on localhost only, and noVNC only on the internal edge network,
+# where the warden's gate is the one way in (Tailscale identity in CMDPOST_ADMINS + active session).
+x11vnc -display :1 -nopw -localhost -forever -shared -quiet -noxdamage -rfbport 5900 >/dev/null 2>&1 &
+websockify --web /usr/share/novnc "${EDGE_IP}:6080" 127.0.0.1:5900 >/dev/null 2>&1 &
 # CDP for Claude, only on the agent network address (not on the tailnet, not on the edge network).
 socat "TCP-LISTEN:9223,bind=${AGENT_IP},fork,reuseaddr" TCP:127.0.0.1:9222 &
 

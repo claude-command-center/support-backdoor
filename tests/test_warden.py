@@ -6,6 +6,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import time
 import unittest
 import urllib.error
@@ -23,14 +25,34 @@ def free_port():
     return p
 
 
+class FakeNoVNC(BaseHTTPRequestHandler):
+    """Stands in for websockify: echoes what the gate forwarded."""
+    seen = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        FakeNoVNC.seen.append(dict(self.headers.items()))
+        body = b"novnc:" + self.path.encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 class WardenTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        cls.hport, cls.aport = free_port(), free_port()
+        cls.hport, cls.aport, cls.vport = free_port(), free_port(), free_port()
+        cls.novnc = ThreadingHTTPServer(("127.0.0.1", 0), FakeNoVNC)
+        threading.Thread(target=cls.novnc.serve_forever, daemon=True).start()
         cls.env = {**os.environ,
                    "WARDEN_RUN_DIR": f"{cls.tmp.name}/run", "WARDEN_DATA_DIR": f"{cls.tmp.name}/data",
                    "WARDEN_HUMAN_BIND": f"127.0.0.1:{cls.hport}", "WARDEN_AGENT_BIND": f"127.0.0.1:{cls.aport}",
+                   "WARDEN_VNC_BIND": f"127.0.0.1:{cls.vport}",
+                   "WARDEN_VNC_UPSTREAM": f"127.0.0.1:{cls.novnc.server_address[1]}",
                    "WARDEN_PROXY_IP": "127.0.0.1", "CMDPOST_ADMINS": "boss@example.com",
                    "CMDPOST_SSH_PRINCIPALS": "admin,root", "CMDPOST_TTL_HOURS": "4", "CMDPOST_NAME": "test"}
         cls.proc = subprocess.Popen([sys.executable, str(WARDEN)], env=cls.env,
@@ -46,6 +68,7 @@ class WardenTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.proc.terminate()
         cls.proc.wait()
+        cls.novnc.shutdown()
         cls.tmp.cleanup()
 
     def req(self, port, path, body=None, headers=None):
@@ -129,6 +152,39 @@ class WardenTest(unittest.TestCase):
         events = [json.loads(l)["event"] for l in out.splitlines()]
         for e in ("warden_start", "session_requested", "session_start", "ssh_cert_issued", "tool_use"):
             self.assertIn(e, events)
+
+    def vnc(self, path, user="boss@example.com"):
+        h = {"Tailscale-User-Login": user} if user else {}
+        r = urllib.request.Request(f"http://127.0.0.1:{self.vport}{path}", headers=h)
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        try:
+            with urllib.request.build_opener(NoRedirect).open(r, timeout=5) as resp:
+                return resp.status, resp.read().decode(), resp.headers
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode(), e.headers
+
+    def test_9_vnc_gate(self):
+        self.ctl("stop")
+        self.assertEqual(self.vnc("/vnc.html", user=None)[0], 403)
+        self.assertEqual(self.vnc("/vnc.html", user="intruder@example.com")[0], 403)
+        self.assertEqual(self.vnc("/vnc.html")[0], 423)  # admin, but no session
+        self.ctl("start", "--hours", "1")
+        code, _, hdr = self.vnc("/")
+        self.assertEqual(code, 302)
+        self.assertIn("autoconnect=true", hdr["Location"])
+        FakeNoVNC.seen.clear()
+        code, body, _ = self.vnc("/app/ui.js")
+        self.assertEqual((code, body), (200, "novnc:/app/ui.js"))
+        fwd = {k.lower(): v for k, v in FakeNoVNC.seen[-1].items()}
+        self.assertNotIn("tailscale-user-login", fwd)
+        self.assertEqual(fwd.get("connection"), "close")
+        self.ctl("stop")
+        self.assertEqual(self.vnc("/app/ui.js")[0], 423)
+        events = [json.loads(l)["event"] for l in self.ctl("audit", "-n", "500").splitlines()]
+        self.assertIn("vnc_denied", events)
 
     def make_key(self):
         d = tempfile.mkdtemp()

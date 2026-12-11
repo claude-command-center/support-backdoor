@@ -145,7 +145,6 @@ if [ ! -f "$DIR/.env" ]; then
   set_env CMDPOST_SSH_PRINCIPALS "$PRINCIPALS"
   set_env CMDPOST_ADDONS "$ADDONS"
   set_env CMDPOST_BROWSER_EXTENSIONS "$EXTENSIONS"
-  set_env CMDPOST_VNC_PASSWORD "$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-8)"
   say "wrote $DIR/.env (600)"
 else
   say "kept existing $DIR/.env"

@@ -1,6 +1,6 @@
 # cmdpost stack. Configure with .env (see .env.example); manage with the `cmdpost` CLI.
 #
-#  phone ──tailnet──▶ tailscale ─┬─ :443  → noVNC (tailscale lives in the browser's netns)  edge net (internal)
+#  phone ──tailnet──▶ tailscale ─┬─ :443  → warden noVNC gate → noVNC (browser)              edge net (internal)
 #                                └─ :8443 → warden human UI  ───────────────▶ warden
 #  claude ── agent net ──▶ warden agent API (state, session request, SSH certs, audit)
 #                     └──▶ browser CDP (socat on the agent address only)
@@ -42,7 +42,7 @@ services:
     shm_size: 1gb
     tmpfs: [ "/tmp:size=2g" ]
     environment:
-      CMDPOST_VNC_PASSWORD: ${CMDPOST_VNC_PASSWORD:?set CMDPOST_VNC_PASSWORD}
+      CMDPOST_BROWSER_EDGE_IP: "${CMDPOST_EDGE_PREFIX:-172.29.10}.2"
       CMDPOST_BROWSER_AGENT_IP: "${CMDPOST_AGENT_PREFIX:-172.29.20}.2"
       CMDPOST_BROWSER_RES: ${CMDPOST_BROWSER_RES:-1280x800}
       CMDPOST_BROWSER_EXTENSIONS: ${CMDPOST_BROWSER_EXTENSIONS:-}
@@ -64,6 +64,8 @@ services:
       WARDEN_PROXY_IP: "${CMDPOST_EDGE_PREFIX:-172.29.10}.2"
       WARDEN_HUMAN_BIND: "${CMDPOST_EDGE_PREFIX:-172.29.10}.3:8091"
       WARDEN_AGENT_BIND: "${CMDPOST_AGENT_PREFIX:-172.29.20}.3:8090"
+      WARDEN_VNC_BIND: "${CMDPOST_EDGE_PREFIX:-172.29.10}.3:8092"
+      WARDEN_VNC_UPSTREAM: "${CMDPOST_EDGE_PREFIX:-172.29.10}.2:6080"
     volumes:
       - session:/run/cmdpost
       - warden-data:/data

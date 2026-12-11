@@ -87,7 +87,7 @@ cmd_url() {
   [ -n "$host" ] || { warn "not on the tailnet yet"; return 0; }
   say ""
   say "  Warden (start/stop sessions):  ${c_bold}https://$host:8443${c_off}"
-  say "  Browser (noVNC):               ${c_bold}https://$host${c_off}   ${c_dim}(VNC password: cmdpost vnc-password)${c_off}"
+  say "  Browser (noVNC):               ${c_bold}https://$host${c_off}   ${c_dim}(admins only, during a session)${c_off}"
   say "  Claude app session name:       ${c_bold}$(envget CMDPOST_NAME)${c_off}"
   say ""
 }
@@ -218,7 +218,6 @@ ${c_bold}cmdpost${c_off} $VERSION - a command post you control from the Claude a
   add <a..> | remove <a..>          install/remove add-ons (rebuilds Claude)
   ssh-ca                 box CA public key + how targets trust it
   audit [-n N]           last audit log lines
-  vnc-password           show the noVNC password
   logs [service]         follow logs
   shell                  bash inside the Claude container
   update [version]       update to a release (default latest), keeps .env and data
@@ -244,7 +243,6 @@ main() {
     remove) cmd_remove "$@" ;;
     ssh-ca) cmd_ssh_ca ;;
     audit) need_env; warden audit "$@" ;;
-    vnc-password) need_env; envget CMDPOST_VNC_PASSWORD ;;
     logs) need_env; dc logs -f --tail 100 "$@" ;;
     shell) need_env; dc exec -it claude bash ;;
     update) cmd_update "$@" ;;
