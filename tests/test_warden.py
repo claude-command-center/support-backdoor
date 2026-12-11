@@ -57,7 +57,8 @@ class WardenTest(unittest.TestCase):
                    "WARDEN_VNC_BIND": f"127.0.0.1:{cls.vport}",
                    "WARDEN_VNC_UPSTREAM": f"127.0.0.1:{cls.novnc.server_address[1]}",
                    "WARDEN_PROXY_IP": "127.0.0.1", "CMDPOST_ADMINS": "boss@example.com",
-                   "CMDPOST_SSH_PRINCIPALS": "admin,root", "CMDPOST_TTL_HOURS": "4", "CMDPOST_NAME": "test"}
+                   "CMDPOST_SSH_PRINCIPALS": "admin,root", "CMDPOST_TTL_HOURS": "4", "CMDPOST_NAME": "test",
+                   "WARDEN_AGENT_SOCK": f"{cls.tmp.name}/agent/agent.sock"}
         cls.proc = subprocess.Popen([sys.executable, str(WARDEN)], env=cls.env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(50):
@@ -205,3 +206,64 @@ class WardenTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VaultTest(WardenTest):
+    """SSH vault: import, nothing private leaks, agent usable only during a session."""
+
+    def gen_key(self, passphrase=""):
+        d = tempfile.mkdtemp(dir=self.tmp.name)
+        k = Path(d) / "id_ed25519"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", passphrase, "-C", "me@laptop", "-f", str(k)], check=True)
+        return k.read_text()
+
+    def agent_keys(self):
+        env = {**os.environ, "SSH_AUTH_SOCK": self.env["WARDEN_AGENT_SOCK"]}
+        return subprocess.run(["ssh-add", "-l"], env=env, capture_output=True, text=True, timeout=10)
+
+    def test_v1_import_and_view(self):
+        priv = self.gen_key()
+        cfg = "Host nas\n  HostName 10.0.0.5\n  User admin\n  IdentityFile ~/.ssh/id_ed25519\n  UseKeychain yes\n"
+        files = [{"name": "id_ed25519", "content": priv}, {"name": "config", "content": cfg},
+                 {"name": "known_hosts", "content": "10.0.0.5 ssh-ed25519 AAAAC3Nza\n"},
+                 {"name": "locked", "content": self.gen_key("secret")}, {"name": "notes.txt", "content": "x"}]
+        code, body = self.req(self.aport, "/vault/ssh/import", {"files": files, "source": "laptop:~/.ssh"})
+        self.assertEqual(code, 200, body)
+        st = {r["file"]: r["status"] for r in body["report"]}
+        self.assertEqual(st, {"id_ed25519": "imported", "config": "imported", "known_hosts": "imported",
+                              "locked": "skipped", "notes.txt": "skipped"})
+        # same key again = already
+        code, body = self.req(self.aport, "/vault/ssh/import", {"files": [{"name": "dup", "content": priv}]})
+        self.assertEqual(body["report"][0]["status"], "already")
+        code, v = self.req(self.aport, "/vault/ssh")
+        self.assertNotIn("PRIVATE KEY", json.dumps(v))
+        self.assertEqual([k["name"] for k in v["keys"]], ["id_ed25519"])
+        self.assertIn("IdentityFile /home/agent/.ssh/vault/id_ed25519.pub", v["config_text"])
+        self.assertNotIn("UseKeychain yes\n", v["config_text"].replace("# cmdpost: dropped: UseKeychain yes", ""))
+        code, hv = self.human("/api/vault")
+        self.assertEqual(code, 200)
+        self.assertNotIn("pub", hv["keys"][0])
+        self.assertEqual(self.human("/api/vault", user="intruder@example.com")[0], 403)
+
+    def test_v2_agent_only_during_session(self):
+        self.ctl("stop")
+        time.sleep(6)
+        self.assertNotEqual(self.agent_keys().returncode, 0)
+        self.ctl("start", "--hours", "1")
+        time.sleep(6)
+        r = self.agent_keys()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("me@laptop", r.stdout)
+        self.ctl("stop")
+        time.sleep(6)
+        self.assertNotEqual(self.agent_keys().returncode, 0)
+
+    def test_v3_human_remove(self):
+        code, v = self.human("/api/vault/remove", {"name": "id_ed25519"})
+        self.assertEqual(code, 200, v)
+        self.assertEqual(v["keys"], [])
+        self.assertEqual(self.human("/api/vault/remove", {"name": "nope"})[0], 404)
+        events = [json.loads(l)["event"] for l in self.ctl("audit", "-n", "500").splitlines()]
+        for e in ("vault_import", "ssh_agent_loaded", "ssh_agent_stopped", "vault_remove"):
+            self.assertIn(e, events)
+

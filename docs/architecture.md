@@ -4,7 +4,7 @@
 |---|---|---|
 | `tailscale` | shares the browser netns | The only way in. Uses `tailscale serve` to publish :443 (noVNC through the warden gate) and :8443 (warden) over HTTPS on the tailnet. Runs in userspace mode, with no `NET_ADMIN`. |
 | `browser` | edge (.2) + agent (.2), owns the netns | Xvnc (TigerVNC, localhost, resizable by the viewer) + Chromium + phone mode (narrow screen → Android UA + touch over CDP) + websockify/noVNC (edge address :6080, reached only by the warden gate). A `socat` relay exposes CDP **only** on the agent-network address. Chromium runs only during a session, with a fresh profile in tmpfs. |
-| `warden` | edge (.3) + agent (.3) | Session gate, SSH CA and audit log. Its human API listens only on the edge network and accepts requests only from the tailscale proxy, with a `Tailscale-User-Login` that is in `CMDPOST_ADMINS`. Its agent API listens only on the agent network. |
+| `warden` | edge (.3) + agent (.3) | Session gate, SSH CA, SSH key vault and audit log. Its human API listens only on the edge network and accepts requests only from the tailscale proxy, with a `Tailscale-User-Login` that is in `CMDPOST_ADMINS`. Its agent API listens only on the agent network. |
 | `claude` | agent (.4) | Claude Code + `claude remote-control` in tmux, Playwright MCP (CDP), helpers `cmdpost-session` / `cmdpost-ssh`, audit hooks in managed settings, and add-ons. |
 
 The `edge` network is `internal` (no internet). Claude is not on it, so it cannot reach the
@@ -22,6 +22,22 @@ networks.
 5. When the session expires or someone taps **End now**, Chromium is killed and its profile deleted, the
    certificates expire on their own, and the Claude container deletes its SSH key and the login caches
    listed by each add-on (`wipe.txt`).
+
+## Host access and the SSH vault
+- **`/share`**: a host folder (`CMDPOST_SHARE_DIR`, default `share/` next to `.env`) mounted read-write in the
+  Claude container. `cmdpost put` / `cmdpost get` copy files in and out. Nothing else of the host is mounted.
+- **The host over SSH**: `cmdpost trust-host <user>` makes the host's sshd trust the box CA and adds `<user>` to the
+  allowed principals. Claude reaches it as `host.cmdpost` (Docker's host gateway) with a session certificate, so it
+  works only during a session and every certificate is audited.
+- **Vault**: `cmdpost absorb-ssh` (host, can strip passphrases interactively) or `cmdpost-vault absorb` (Claude: from
+  `/share` or from a host over SSH) send private keys, ssh config and known_hosts to the warden, which keeps the keys in
+  `/data/vault` (mounted only there, unencrypted at rest like the CA key). While a session is active the warden runs
+  `ssh-agent` with them (lifetime = time left) behind a relay socket in the `sshagent` volume, mounted read-only in the
+  Claude container (`SSH_AUTH_SOCK`). The relay refuses connections when no session is open and audits each use.
+  Claude receives only public keys, the ssh config (IdentityFile rewritten to the `.pub`, macOS-only options dropped)
+  and known_hosts. Admins can remove keys on the warden page or with `cmdpost vault remove`.
+- Through `cmdpost-vault absorb`, key bytes pass through the Claude container in memory on the way to the warden (never
+  written to its disk). For keys Claude must never touch, use `cmdpost absorb-ssh` on the host.
 
 ## Threat model
 **Protected:**

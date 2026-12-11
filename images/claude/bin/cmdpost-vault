@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""SSH keys held by the warden (the vault). Claude can use them through ssh-agent during a session,
+but never reads the private keys.
+
+  cmdpost-vault list                         keys, configs and known_hosts in the vault
+  cmdpost-vault sync                         refresh ~/.ssh/vault (public keys, ssh config, known_hosts)
+  cmdpost-vault absorb PATH...               import keys/config/known_hosts from local files or dirs
+                                             (files under /share are deleted after a successful import)
+  cmdpost-vault absorb USER@HOST[:DIR]       import from a host over SSH (default DIR ~/.ssh);
+                                             needs a session + `cmdpost-ssh USER` first
+        --remove                             also delete the imported PRIVATE keys at the source
+                                             (only with the human's explicit OK)
+"""
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+W = os.environ.get("CMDPOST_WARDEN_URL", "http://warden:8090")
+HOME = Path.home()
+VAULT = HOME / ".ssh" / "vault"
+SHARE = Path(os.environ.get("CMDPOST_SHARE", "/share"))
+MAX_FILE = 64 * 1024
+SKIP = re.compile(r"^(authorized_keys2?|.*\.pub|.*\.sock|agent\..*|environment|rc|cmdpost_.*)$")
+REMOTE_RE = re.compile(r"^([a-z_][a-z0-9_.-]*@[A-Za-z0-9_.:-]+?)(?::(.*))?$")
+
+
+def api(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(W + path, data=data, method="GET" if body is None else "POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        sys.exit(f"cmdpost-vault: {json.load(e).get('error', e)}")
+
+
+def wanted(name):
+    return not SKIP.match(name)
+
+
+def local_files(paths):
+    files, origin = [], {}
+    for p in map(Path, paths):
+        items = sorted(x for x in p.iterdir() if x.is_file()) if p.is_dir() else [p]
+        for f in items:
+            if not wanted(f.name) or f.stat().st_size > MAX_FILE:
+                continue
+            try:
+                files.append({"name": f.name, "content": f.read_text()})
+            except (UnicodeDecodeError, PermissionError):
+                continue
+            origin[f.name] = f
+    return files, origin
+
+
+def remote_files(target, rdir):
+    rdir = rdir or "~/.ssh"
+    # One tar of the regular files at the top of the dir; nothing is written on this box.
+    cmd = f"cd {rdir} && find . -maxdepth 1 -type f -size -64k -print0 | tar -c --null -T - -f -"
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", target, cmd], capture_output=True)
+    if r.returncode != 0:
+        sys.exit(f"cmdpost-vault: ssh {target} failed: {r.stderr.decode().strip()[-300:]}\n"
+                 f"(needs an active session and `cmdpost-ssh <user>` first)")
+    files = []
+    with tarfile.open(fileobj=io.BytesIO(r.stdout)) as t:
+        for m in t.getmembers():
+            name = Path(m.name).name
+            if not m.isfile() or not wanted(name):
+                continue
+            try:
+                files.append({"name": name, "content": t.extractfile(m).read().decode()})
+            except UnicodeDecodeError:
+                continue
+    return files
+
+
+def sync(quiet=False):
+    v = api("/vault/ssh")
+    VAULT.mkdir(parents=True, exist_ok=True)
+    os.chmod(HOME / ".ssh", 0o700)
+    for old in VAULT.glob("*.pub"):
+        old.unlink()
+    for k in v["keys"]:
+        (VAULT / f"{k['name']}.pub").write_text(k["pub"] + "\n")
+    (VAULT / "known_hosts").write_text(v.get("known_hosts_text", ""))
+    (VAULT / "config").write_text(
+        "# Written by cmdpost-vault sync from the warden vault. Do not edit: it is overwritten.\n"
+        + v.get("config_text", "")
+        + f"\nHost *\n  UserKnownHostsFile ~/.ssh/known_hosts {VAULT}/known_hosts\n")
+    cfg = HOME / ".ssh" / "config"
+    cur = cfg.read_text() if cfg.exists() else ""
+    inc = f"Include {VAULT}/config\n"
+    if inc not in cur:
+        cfg.write_text(inc + cur)   # must come before any Host block to apply everywhere
+        os.chmod(cfg, 0o600)
+    if not quiet:
+        print(f"vault: {len(v['keys'])} key(s), {len(v['configs'])} config(s), {v['known_hosts']} known_hosts line(s)")
+    return v
+
+
+def cmd_list():
+    v = api("/vault/ssh")
+    for k in v["keys"]:
+        print(f"{k['name']:<24} {k['type']:<8} {k['fingerprint']}  {k['comment']}  (from {k['source']})")
+    for c in v["configs"]:
+        print(f"config {c['name']}  (from {c['source']})")
+    print(f"known_hosts: {v['known_hosts']} line(s)")
+    st = api("/state")
+    print("agent: " + ("usable now (session active)" if st["active"] else "locked: keys work only during a session"))
+
+
+def cmd_absorb(args):
+    remove = "--remove" in args
+    args = [a for a in args if a != "--remove"]
+    if not args:
+        sys.exit(__doc__)
+    for a in args:
+        m = REMOTE_RE.match(a) if not Path(a).exists() else None
+        if m:
+            target, rdir = m.group(1), m.group(2)
+            files, origin, source = remote_files(target, rdir), {}, f"{target}:{rdir or '~/.ssh'}"
+        else:
+            files, origin = local_files([a])
+            source = f"local:{Path(a).resolve()}"
+        if not files:
+            print(f"{a}: nothing to import")
+            continue
+        rep = api("/vault/ssh/import", {"files": files, "source": source})["report"]
+        for r in rep:
+            extra = r.get("key") or r.get("config") or r.get("why") or (f"{r['lines']} line(s)" if "lines" in r else "")
+            print(f"  {r['file']:<24} {r['status']:<9} {extra}")
+        keys = [r["file"] for r in rep if r["status"] in ("imported", "already") and r.get("fingerprint")]
+        in_share = all(str(p.resolve()).startswith(str(SHARE) + "/") for p in origin.values()) if origin else False
+        if keys and (remove or in_share):
+            if m:
+                q = " ".join("'" + k.replace("'", "") + "'" for k in keys)
+                subprocess.run(["ssh", "-o", "BatchMode=yes", target, f"cd {rdir or '~/.ssh'} && rm -f -- {q}"],
+                               check=False)
+            else:
+                for k in keys:
+                    origin[k].unlink(missing_ok=True)
+            print(f"  removed {len(keys)} private key file(s) at the source")
+    sync()
+
+
+def main():
+    cmd, rest = (sys.argv[1] if len(sys.argv) > 1 else "list"), sys.argv[2:]
+    if cmd == "list":
+        cmd_list()
+    elif cmd == "sync":
+        sync()
+    elif cmd == "absorb":
+        cmd_absorb(rest)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

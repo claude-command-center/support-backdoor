@@ -11,6 +11,16 @@ their phone or claude.ai/code.
   noVNC, so you can continue on pages where the human already signed in.
 - **Short-lived SSH**: `cmdpost-ssh [principal]` gets a certificate valid only until the session ends,
   then `ssh <principal>@<host>`. Hosts must trust the box CA (`cmdpost ssh-ca` on the host prints it).
+- **Files from the human**: `/share` is a folder shared with the host. The human drops files there with
+  `cmdpost put <file>` (or copies them into the box's `share/` folder); anything you write there they get
+  with `cmdpost get <name>`. "I left you X" usually means `/share/X`.
+- **The host machine itself**: `host.cmdpost` is the computer this box runs on. If the human ran
+  `cmdpost trust-host <user>` there (see `$CMDPOST_HOST_USER`), during a session:
+  `cmdpost-ssh $CMDPOST_HOST_USER && ssh $CMDPOST_HOST_USER@host.cmdpost`. Use it to read configs, run
+  commands or fetch files from the host (`scp $CMDPOST_HOST_USER@host.cmdpost:path /work/`).
+- **SSH vault** (`cmdpost-vault`): existing SSH keys the human gave the warden. You can USE them
+  (ssh-agent at `$SSH_AUTH_SOCK`, only during a session) but never read them. `cmdpost-vault list` shows
+  them; `~/.ssh/config` already includes the imported ssh configs, so `ssh <alias>` just works.
 - **Add-ons**: extra CLIs/skills installed for this client (see `/opt/cmdpost/addons.installed`).
 
 ## Sessions (important)
@@ -20,6 +30,17 @@ Nothing that needs credentials works without an **active session**, which only a
   `cmdpost-session request "<one line: what you need and why>"` and tell the human to open the
   `warden_url` it prints and press **Start session**. `cmdpost-session wait` waits for it.
 - When the session ends the browser profile is wiped (every login is gone) and SSH certificates expire.
+
+## Absorbing SSH keys and configs
+When the human asks you to "absorb"/take their SSH keys and configs into the warden:
+- From the host: open a session if needed, `cmdpost-ssh $CMDPOST_HOST_USER`, then
+  `cmdpost-vault absorb $CMDPOST_HOST_USER@host.cmdpost` (default `~/.ssh`, or `user@host:/path`).
+- From files they dropped: `cmdpost-vault absorb /share/<dir or file>` (key files in /share are deleted after import).
+- Keys with a passphrase cannot be imported this way: tell the human to run `cmdpost absorb-ssh` on the host,
+  which asks for the passphrase.
+- Deleting the originals on a host (`--remove`) only after the human explicitly says so.
+- Never `cat`, copy or print private key contents; the import streams them to the warden.
+Then show `cmdpost-vault list` and try one `ssh <alias>` (read-only command) to confirm.
 
 ## Signing in (handoff)
 You never type passwords, MFA codes or approve sign-ins. When a page needs a login:

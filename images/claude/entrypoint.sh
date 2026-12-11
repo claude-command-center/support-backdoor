@@ -30,6 +30,8 @@ for a in $(tr ',' ' ' < /opt/cmdpost/addons.installed 2>/dev/null); do
   fi
 done
 [ -d /work/.git ] || git -C /work init -q 2>/dev/null || true
+# Public half of the warden vault (pub keys, ssh config, known_hosts); private keys stay in the warden.
+cmdpost-vault sync >/dev/null 2>&1 || echo "claude: vault sync failed (warden not up yet?)"
 
 # 3. When a session ends, wipe what it left behind: SSH key/cert and each add-on's login caches.
 session_active() { jq -e --argjson now "$(date +%s)" '.active == true and (.expires_at // 0) > $now' /run/cmdpost/session.json >/dev/null 2>&1; }

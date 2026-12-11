@@ -42,12 +42,26 @@ render_serve() {
   sed "s/__EDGE__/$edge/g" "$DIR/tailscale/serve.json.tmpl" > "$DIR/state/serve.json"
 }
 
+share_dir() {
+  local d; d="$(envget CMDPOST_SHARE_DIR)"; d="${d:-./share}"
+  case "$d" in /*) ;; *) d="$DIR/${d#./}" ;; esac
+  printf '%s' "$d"
+}
+ensure_share() {
+  local d; d="$(share_dir)"
+  mkdir -p "$d"
+  chown 10003:10003 "$d"   # the Claude container's user
+  chmod 0770 "$d"
+}
+host_user_home() { getent passwd "$1" | cut -d: -f6; }
+
 ts_json() { dc exec -T tailscale tailscale status --json 2>/dev/null || echo '{}'; }
 ts_host() { ts_json | jq -r '.Self.DNSName // empty' | sed 's/\.$//'; }
 
 cmd_up() {
   need_env
   render_serve
+  ensure_share
   say "${c_bold}Building and starting $(envget CMDPOST_NAME)…${c_off}"
   dc up -d --build --remove-orphans
   say "Waiting for Tailscale…"
@@ -60,7 +74,7 @@ cmd_up() {
       warn "or open the login URL from: cmdpost logs tailscale"
       break
     fi
-    if dc logs --tail 20 tailscale 2>/dev/null | grep -q "requested tags .* are invalid or not permitted"; then
+    if grep -q "requested tags .* are invalid or not permitted" <<<"$(dc logs --tail 20 tailscale 2>/dev/null)"; then
       warn "Tailscale rejected the tags ($(envget TS_EXTRA_ARGS | sed 's/--advertise-tags=//'))."
       warn "In the Tailscale admin: Access controls -> add \"tagOwners\": {\"tag:cmdpost\": [\"autogroup:admin\"]},"
       warn "then create a new auth key with that tag and run: cmdpost set-key tskey-auth-..."
@@ -162,7 +176,126 @@ cmd_ssh_ca() {
   say "${c_dim}On each target host (as root), trust this box for short-lived certificates:${c_off}"
   say "  echo '$ca' > /etc/ssh/cmdpost_ca.pub"
   say "  echo 'TrustedUserCAKeys /etc/ssh/cmdpost_ca.pub' >> /etc/ssh/sshd_config && systemctl reload ssh"
+  say "${c_dim}For this machine itself, just run: cmdpost trust-host <user>${c_off}"
   say "${c_dim}Principals the box may request: $(envget CMDPOST_SSH_PRINCIPALS | sed 's/^$/(none: set CMDPOST_SSH_PRINCIPALS)/')${c_off}"
+}
+
+cmd_put() {
+  need_env
+  [ $# -gt 0 ] || die "usage: cmdpost put <file|dir> [...]"
+  ensure_share
+  local d; d="$(share_dir)"
+  for f in "$@"; do
+    [ -e "$f" ] || die "not found: $f"
+    cp -a -- "$f" "$d/"
+    chown -R 10003:10003 "$d/$(basename "$f")"
+    ok "Claude sees it as /share/$(basename "$f")"
+  done
+}
+
+cmd_get() {
+  need_env
+  local d; d="$(share_dir)"
+  if [ $# -eq 0 ]; then ls -la "$d"; return; fi
+  local dest="${2:-.}" owner="${SUDO_USER:-root}"
+  [ -e "$d/$1" ] || die "not in the share: $1 (cmdpost get lists it)"
+  cp -a -- "$d/$1" "$dest"
+  local out="$dest"; [ -d "$dest" ] && out="$dest/$(basename "$1")"
+  chown -R "$owner:" "$out" 2>/dev/null || true
+  ok "$out"
+}
+
+cmd_trust_host() {
+  need_env
+  local user="${1:-${SUDO_USER:-}}"
+  [ -n "$user" ] && [ "$user" != root ] || die "usage: cmdpost trust-host <user>   (a non-root account on this machine)"
+  id "$user" >/dev/null 2>&1 || die "no such user: $user"
+  command -v sshd >/dev/null || [ -x /usr/sbin/sshd ] || die "no SSH server here: install it first (apt install openssh-server)"
+  local sshd; sshd="$(command -v sshd || echo /usr/sbin/sshd)"
+  warden ca > /etc/ssh/cmdpost_ca.pub
+  chmod 644 /etc/ssh/cmdpost_ca.pub
+  local cur; cur="$("$sshd" -T 2>/dev/null | awk '$1=="trustedusercakeys"{print $2}')"
+  if [ "$cur" != /etc/ssh/cmdpost_ca.pub ]; then
+    if [ -n "$cur" ] && [ "$cur" != none ]; then
+      warn "sshd already trusts another CA ($cur): add the line from 'cmdpost ssh-ca' to that file instead"
+      cat /etc/ssh/cmdpost_ca.pub >> "$cur"
+    elif grep -qE '^Include +/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config; then
+      printf 'TrustedUserCAKeys /etc/ssh/cmdpost_ca.pub\n' > /etc/ssh/sshd_config.d/10-cmdpost.conf
+    else
+      printf '\nTrustedUserCAKeys /etc/ssh/cmdpost_ca.pub\n' >> /etc/ssh/sshd_config
+    fi
+  fi
+  "$sshd" -t || die "sshd config test failed, not reloading"
+  systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || service ssh reload 2>/dev/null \
+    || warn "could not reload sshd: restart it yourself"
+  local pr; pr="$(envget CMDPOST_SSH_PRINCIPALS)"
+  [[ ",$pr," == *",$user,"* ]] || envset CMDPOST_SSH_PRINCIPALS "${pr:+$pr,}$user"
+  envset CMDPOST_HOST_USER "$user"
+  dc up -d warden claude >/dev/null
+  ok "Claude can reach this machine during a session:  cmdpost-ssh $user && ssh $user@host.cmdpost"
+  say "${c_dim}Undo: remove /etc/ssh/cmdpost_ca.pub and the TrustedUserCAKeys line, then reload sshd.${c_off}"
+}
+
+# Absorb existing SSH keys, ssh config and known_hosts into the warden vault.
+cmd_absorb_ssh() {
+  need_env
+  local remove=0 yes=0 paths=()
+  while [ $# -gt 0 ]; do
+    case "$1" in --remove) remove=1 ;; -y|--yes) yes=1 ;; *) paths+=("$1") ;; esac; shift
+  done
+  [ ${#paths[@]} -gt 0 ] || paths=("$(host_user_home "${SUDO_USER:-root}")/.ssh")
+  local tmp; tmp="$(mktemp -d)"; chmod 700 "$tmp"
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" EXIT
+  local files=() f n
+  for p in "${paths[@]}"; do
+    if [ -d "$p" ]; then for f in "$p"/*; do [ -f "$f" ] && files+=("$f"); done
+    elif [ -f "$p" ]; then files+=("$p")
+    else die "not found: $p"; fi
+  done
+  local json='[]' imported_from=()
+  for f in "${files[@]}"; do
+    n="$(basename "$f")"
+    case "$n" in authorized_keys*|*.pub|*.sock|agent.*|environment|rc) continue ;; esac
+    [ "$(stat -c %s "$f")" -le 65536 ] || continue
+    if grep -qE -- '-----BEGIN (OPENSSH|RSA|EC|DSA) PRIVATE KEY-----' "$f" 2>/dev/null; then
+      cp "$f" "$tmp/$n"; chmod 600 "$tmp/$n"
+      if ! ssh-keygen -y -P '' -f "$tmp/$n" >/dev/null 2>&1; then
+        say "${c_bold}$n${c_off} has a passphrase. Type it once so the warden can hold it (Enter to skip):"
+        if ! ssh-keygen -p -N '' -f "$tmp/$n" >/dev/null; then warn "skipped $n"; continue; fi
+      fi
+      imported_from+=("$f")
+      json="$(jq --arg n "$n" --rawfile c "$tmp/$n" '. + [{name: $n, content: $c}]' <<<"$json")"
+    elif [ "$n" = config ] || [[ "$n" == *.conf ]] || [[ "$n" == known_hosts* ]]; then
+      json="$(jq --arg n "$n" --rawfile c "$f" '. + [{name: $n, content: $c}]' <<<"$json")"
+    fi
+  done
+  [ "$json" != '[]' ] || die "no keys, config or known_hosts found in: ${paths[*]}"
+  local out
+  out="$(jq -n --argjson f "$json" '{files: $f}' | dc exec -T warden python3 /app/warden.py ctl vault-import \
+          --source "$(hostname):${paths[*]}" --by "${SUDO_USER:-root}")"
+  rm -rf "$tmp"
+  jq -r '.report[] | "  \(.file)\t\(.status)\t\(.key // .config // .why // (if .lines then "\(.lines) line(s)" else "" end))"' <<<"$out" | column -t -s $'\t'
+  dc exec -T claude cmdpost-vault sync >/dev/null 2>&1 || true
+  if [ $remove -eq 1 ] && [ ${#imported_from[@]} -gt 0 ]; then
+    if [ $yes -eq 0 ]; then
+      read -r -p "Delete ${#imported_from[@]} private key file(s) from this machine (${imported_from[*]})? [y/N] " a
+      [ "$a" = y ] || { say "kept the originals"; return 0; }
+    fi
+    for f in "${imported_from[@]}"; do shred -u "$f" 2>/dev/null || rm -f "$f"; done
+    ok "originals deleted; the keys now live only in the warden"
+  fi
+  ok "absorbed. Claude can use the keys during a session (cmdpost vault to list)"
+}
+
+cmd_vault() {
+  need_env
+  case "${1:-list}" in
+    list) warden vault-list | jq -r '(.keys[] | "\(.name)\t\(.type)\t\(.fingerprint)\t\(.source)"), (.configs[] | "config \(.name)\t\t\t\(.source)"), "known_hosts: \(.known_hosts) line(s)"' | column -t -s $'\t' ;;
+    remove) [ -n "${2:-}" ] || die "usage: cmdpost vault remove <name>"; warden vault-remove "$2" --by "${SUDO_USER:-root}" >/dev/null; ok "removed $2"
+            dc exec -T claude cmdpost-vault sync >/dev/null 2>&1 || true ;;
+    *) die "usage: cmdpost vault [list|remove <name>]" ;;
+  esac
 }
 
 cmd_update() {
@@ -217,6 +350,10 @@ ${c_bold}cmdpost${c_off} $VERSION - a command post you control from the Claude a
   addons                 list add-ons (✔ = installed)
   add <a..> | remove <a..>          install/remove add-ons (rebuilds Claude)
   ssh-ca                 box CA public key + how targets trust it
+  put <file..> | get [name [dest]]  hand files to Claude (/share) / take what it left there
+  trust-host [user]      let Claude SSH into THIS machine (session certificate) as <user>
+  absorb-ssh [path..] [--remove]    move SSH keys/config/known_hosts into the warden vault (default ~/.ssh)
+  vault [list|remove N]  keys held by the warden
   audit [-n N]           last audit log lines
   logs [service]         follow logs
   shell                  bash inside the Claude container
@@ -242,6 +379,11 @@ main() {
     add) cmd_add "$@" ;;
     remove) cmd_remove "$@" ;;
     ssh-ca) cmd_ssh_ca ;;
+    put) cmd_put "$@" ;;
+    get) cmd_get "$@" ;;
+    trust-host) cmd_trust_host "$@" ;;
+    absorb-ssh) cmd_absorb_ssh "$@" ;;
+    vault) cmd_vault "$@" ;;
     audit) need_env; warden audit "$@" ;;
     logs) need_env; dc logs -f --tail 100 "$@" ;;
     shell) need_env; dc exec -it claude bash ;;

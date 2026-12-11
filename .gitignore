@@ -2,3 +2,4 @@
 state/
 *.tar.gz
 __pycache__/
+share/

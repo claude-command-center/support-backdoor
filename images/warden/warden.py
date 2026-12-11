@@ -174,6 +174,8 @@ def reaper():
                     write_state(st)
             if changed:
                 audit("warden", "session_expired")
+            if KEYS:
+                KEYS.sync()
         except Exception as e:  # never let the reaper die
             print(f"reaper: {e}", file=sys.stderr)
         time.sleep(5)
@@ -201,6 +203,280 @@ def sign_pubkey(pubkey, principals, seconds):
                        check=True, capture_output=True)
         cert = (Path(d) / "key-cert.pub").read_text().strip()
     return ident, cert
+
+
+# ---------------------------------------------------------------- SSH vault
+#
+# Existing SSH keys "absorbed" into the warden. Private keys live only in /data/vault (this
+# container). During a session an ssh-agent holds them (lifetime = time left) and a relay socket
+# in a volume shared read-only with Claude lets it USE them without ever reading them. The
+# non-secret parts (public keys, ssh config with IdentityFile pointing at the .pub, known_hosts)
+# are handed to Claude so `ssh host` just works.
+
+VAULT_DIR = DATA_DIR / "vault" / "ssh"
+VAULT_META = VAULT_DIR / "vault.json"
+AGENT_SOCK = Path(os.environ.get("WARDEN_AGENT_SOCK", "/run/cmdpost-agent/agent.sock"))
+VAULT_MAX_FILES = 64
+VAULT_MAX_FILE = 64 * 1024
+CLAUDE_VAULT = os.environ.get("CMDPOST_CLAUDE_VAULT", "/home/agent/.ssh/vault")
+KEY_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+PRIVATE_RE = re.compile(r"-----BEGIN (OPENSSH|RSA|EC|DSA) PRIVATE KEY-----")
+# ssh_config keywords that are macOS-only or point at files the box does not have.
+CFG_DROP = {"usekeychain", "include", "identityagent", "controlpath", "controlmaster", "controlpersist"}
+
+
+def _vault_load():
+    try:
+        return json.loads(VAULT_META.read_text())
+    except (FileNotFoundError, ValueError):
+        return {"keys": {}, "configs": {}, "known_hosts": [], "gen": 0}
+
+
+def _vault_save(v):
+    VAULT_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(VAULT_DIR, 0o700)
+    v["gen"] = int(v.get("gen", 0)) + 1
+    tmp = VAULT_META.with_suffix(".tmp")
+    tmp.write_text(json.dumps(v, indent=1))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, VAULT_META)
+
+
+def _slug(s, default="key"):
+    s = KEY_NAME_RE.sub("-", s).strip("-.")[:48]
+    return s or default
+
+
+def _key_info(text):
+    """(pub, fingerprint) of an unencrypted private key, or raises ValueError."""
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "k"
+        f.write_text(text if text.endswith("\n") else text + "\n")
+        os.chmod(f, 0o600)
+        r = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", str(f)], capture_output=True, text=True)
+        if r.returncode != 0:
+            err = (r.stderr or "").lower()
+            raise ValueError("encrypted with a passphrase" if "passphrase" in err or "incorrect" in err
+                             else "not a valid private key")
+        pub = r.stdout.strip()
+        pf = Path(d) / "k.pub"
+        pf.write_text(pub + "\n")
+        fp = subprocess.run(["ssh-keygen", "-lf", str(pf)], capture_output=True, text=True, check=True).stdout.split()
+    return pub, fp[1], fp[-1].strip("()")
+
+
+def _rewrite_config(text, idmap):
+    """ssh_config for Claude: IdentityFile → the vault .pub (the agent holds the private part)."""
+    out = []
+    for line in text.splitlines():
+        s = line.strip()
+        kw = s.split(None, 1)[0].lower() if s and not s.startswith("#") else ""
+        kw = kw.split("=", 1)[0]
+        if kw == "identityfile":
+            path = s.split(None, 1)[1].strip().strip('"') if " " in s else s.split("=", 1)[-1].strip()
+            name = idmap.get(Path(path).name)
+            indent = line[:len(line) - len(line.lstrip())]
+            if name:
+                out.append(f"{indent}IdentityFile {CLAUDE_VAULT}/{name}.pub")
+                out.append(f"{indent}IdentitiesOnly yes")
+            else:
+                out.append(f"{indent}# not in the vault: {s}")
+        elif kw in CFG_DROP:
+            out.append(f"# cmdpost: dropped: {s}")
+        else:
+            out.append(line)
+    return "\n".join(out) + "\n"
+
+
+def vault_import(files, source, by):
+    """files = [{"name": "id_ed25519", "content": "..."}]. Returns a report per file."""
+    if not isinstance(files, list) or len(files) > VAULT_MAX_FILES:
+        raise ValueError(f"files must be a list of at most {VAULT_MAX_FILES}")
+    source = str(source or "unknown")[:200]
+    report = []
+    with Locked():
+        v = _vault_load()
+        by_fp = {k["fingerprint"]: n for n, k in v["keys"].items()}
+        idmap = {}            # original file name -> vault key name (for this import's configs)
+        configs = []
+        for f in files:
+            name = Path(str((f or {}).get("name") or "")).name
+            text = str((f or {}).get("content") or "")
+            if not name or len(text.encode()) > VAULT_MAX_FILE:
+                report.append({"file": name or "?", "status": "skipped", "why": "no name or too large"})
+                continue
+            if PRIVATE_RE.search(text):
+                try:
+                    pub, fp, ktype = _key_info(text)
+                except (ValueError, subprocess.CalledProcessError) as e:
+                    report.append({"file": name, "status": "skipped", "why": str(e)})
+                    continue
+                if fp in by_fp:
+                    idmap[name] = by_fp[fp]
+                    report.append({"file": name, "status": "already", "key": by_fp[fp], "fingerprint": fp})
+                    continue
+                kname, i = _slug(name), 2
+                while kname in v["keys"]:
+                    kname, i = f"{_slug(name)}-{i}", i + 1
+                (VAULT_DIR / "keys").mkdir(parents=True, exist_ok=True)
+                kf = VAULT_DIR / "keys" / kname
+                kf.write_text(text if text.endswith("\n") else text + "\n")
+                os.chmod(kf, 0o600)
+                v["keys"][kname] = {"pub": pub, "fingerprint": fp, "type": ktype,
+                                    "comment": " ".join(pub.split()[2:])[:120], "source": f"{source}/{name}",
+                                    "added_at": now(), "added_by": by}
+                by_fp[fp] = kname
+                idmap[name] = kname
+                report.append({"file": name, "status": "imported", "key": kname, "fingerprint": fp})
+            elif name == "config" or name.endswith(".conf"):
+                configs.append((name, text))
+            elif name.startswith("known_hosts"):
+                lines = [ln for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
+                have = set(v["known_hosts"])
+                new = [ln for ln in lines if ln not in have]
+                v["known_hosts"] = (v["known_hosts"] + new)[-5000:]
+                report.append({"file": name, "status": "imported", "lines": len(new)})
+            else:
+                report.append({"file": name, "status": "skipped", "why": "not a private key, config or known_hosts"})
+        for name, text in configs:
+            cname = _slug(f"{source}-{name}", "config")
+            v["configs"][cname] = {"text": _rewrite_config(text, idmap), "source": f"{source}/{name}",
+                                   "added_at": now(), "added_by": by}
+            report.append({"file": name, "status": "imported", "config": cname})
+        _vault_save(v)
+    audit("warden", "vault_import", by=by, source=source,
+          result=[{k: r.get(k) for k in ("file", "status", "key", "fingerprint")} for r in report])
+    return report
+
+
+def vault_remove(name, by):
+    with Locked():
+        v = _vault_load()
+        if name in v["keys"]:
+            fp = v["keys"].pop(name)["fingerprint"]
+            (VAULT_DIR / "keys" / name).unlink(missing_ok=True)
+        elif name in v["configs"]:
+            fp = None
+            v["configs"].pop(name)
+        else:
+            return False
+        _vault_save(v)
+    audit("human" if not by.startswith("host") else "host", "vault_remove", by=by, name=name, fingerprint=fp)
+    return True
+
+
+def vault_view(full=False):
+    """What anyone but the warden may see: never private keys."""
+    v = _vault_load()
+    keys = [{"name": n, **{k: m[k] for k in ("fingerprint", "type", "comment", "source", "added_at", "added_by")},
+             **({"pub": m["pub"]} if full else {})} for n, m in sorted(v["keys"].items())]
+    out = {"keys": keys, "configs": [{"name": n, "source": c["source"]} for n, c in sorted(v["configs"].items())],
+           "known_hosts": len(v["known_hosts"])}
+    if full:
+        out["config_text"] = "".join(f"# from {c['source']}\n{c['text']}\n" for _, c in sorted(v["configs"].items()))
+        out["known_hosts_text"] = "\n".join(v["known_hosts"]) + ("\n" if v["known_hosts"] else "")
+    return out
+
+
+class KeyAgent:
+    """ssh-agent with the vault keys, alive only while a session is active.
+
+    ssh-agent refuses clients with another uid, so Claude talks to a relay socket (AGENT_SOCK,
+    world-connectable in a volume mounted read-only in the Claude container) that checks the
+    session on every connection and forwards to the private agent socket.
+    """
+
+    def __init__(self):
+        self.proc = None
+        self.dir = Path(tempfile.mkdtemp(prefix="cmdpost-agent-"))
+        self.priv = self.dir / "agent.sock"
+        self.loaded = None      # (vault gen, expires_at) currently loaded
+        self.mu = threading.Lock()
+
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def stop(self):
+        if self.running():
+            self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc, self.loaded = None, None
+        self.priv.unlink(missing_ok=True)
+
+    def sync(self):
+        """Match the agent to the session and the vault (called by the reaper every few seconds)."""
+        with self.mu:
+            st = read_state()
+            active = bool(st["active"]) and not expire_if_due(st)
+            v = _vault_load()
+            if not active or not v["keys"]:
+                if self.running():
+                    self.stop()
+                    audit("warden", "ssh_agent_stopped", reason="session closed" if not active else "vault empty")
+                return
+            want = (v.get("gen", 0), st["expires_at"])
+            if self.running() and self.loaded == want:
+                return
+            if not self.running():
+                self.priv.unlink(missing_ok=True)
+                self.proc = subprocess.Popen(["ssh-agent", "-D", "-a", str(self.priv)],
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for _ in range(50):
+                    if self.priv.exists():
+                        break
+                    time.sleep(0.05)
+            env = {**os.environ, "SSH_AUTH_SOCK": str(self.priv)}
+            subprocess.run(["ssh-add", "-D"], env=env, capture_output=True)
+            secs = max(60, int(st["expires_at"] - now()))
+            loaded = []
+            for n in v["keys"]:
+                kf = VAULT_DIR / "keys" / n
+                r = subprocess.run(["ssh-add", "-q", "-t", str(secs), str(kf)], env=env, capture_output=True)
+                if r.returncode == 0:
+                    loaded.append(n)
+            self.loaded = want
+            audit("warden", "ssh_agent_loaded", keys=loaded, seconds=secs)
+
+    def relay(self):
+        AGENT_SOCK.parent.mkdir(parents=True, exist_ok=True)
+        AGENT_SOCK.unlink(missing_ok=True)
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(AGENT_SOCK))
+        os.chmod(AGENT_SOCK, 0o666)   # the Claude container runs as another uid
+        srv.listen(16)
+        while True:
+            conn, _ = srv.accept()
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        try:
+            if not session_active() or not self.running():
+                return
+            up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            up.connect(str(self.priv))
+            audit("agent", "ssh_agent_use")
+            with up:
+                while True:
+                    r, _, _ = select.select([conn, up], [], [], 30)
+                    if not r:
+                        if not session_active():
+                            return
+                        continue
+                    for s_ in r:
+                        data = s_.recv(65536)
+                        if not data:
+                            return
+                        (up if s_ is conn else conn).sendall(data)
+        except OSError:
+            return
+        finally:
+            conn.close()
+
+
+KEYS = None   # KeyAgent, created by the server process only (not by `warden ctl`)
 
 
 # ---------------------------------------------------------------- HTTP
@@ -283,6 +559,10 @@ class HumanHandler(Base):
             if err:
                 return self.send_json(403, {"error": err})
             return self.send_json(200, {**public_view(read_state()), "you": user})
+        if self.path == "/api/vault":
+            if err:
+                return self.send_json(403, {"error": err})
+            return self.send_json(200, vault_view())
         self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
@@ -301,6 +581,12 @@ class HumanHandler(Base):
         if self.path == "/api/session/stop":
             st = stop_session(user)
             return self.send_json(200, public_view(st))
+        if self.path == "/api/vault/remove":
+            if not vault_remove(str(body.get("name") or ""), user):
+                return self.send_json(404, {"error": "no such key or config"})
+            if KEYS:
+                KEYS.sync()
+            return self.send_json(200, vault_view())
         if self.path == "/api/request/dismiss":
             with Locked():
                 st = read_state()
@@ -440,11 +726,13 @@ class AgentHandler(Base):
             return self.send_json(200, public_view(read_state()))
         if self.path == "/ssh/ca.pub":
             return self.send_json(200, {"ca": ensure_ca()})
+        if self.path == "/vault/ssh":
+            return self.send_json(200, vault_view(full=True))
         self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
         try:
-            body = self.body_json()
+            body = self.body_json(limit=4 * 1024 * 1024 if self.path == "/vault/ssh/import" else 64 * 1024)
         except ValueError as e:
             return self.send_json(400, {"error": str(e)})
         if self.path == "/session/request":
@@ -480,6 +768,15 @@ class AgentHandler(Base):
                 return self.send_json(500, {"error": "signing failed", "detail": e.stderr.decode()[-300:]})
             audit("warden", "ssh_cert_issued", id=ident, principals=wanted, seconds=int(seconds))
             return self.send_json(200, {"cert": cert, "id": ident, "expires_at": st["expires_at"]})
+        if self.path == "/vault/ssh/import":
+            # Adding keys grants nothing by itself: they can only be USED during a human-started session.
+            try:
+                report = vault_import(body.get("files"), body.get("source"), "agent")
+            except ValueError as e:
+                return self.send_json(400, {"error": str(e)})
+            if KEYS:
+                KEYS.sync()
+            return self.send_json(200, {"report": report})
         if self.path == "/audit":
             event = str(body.get("event") or "agent_event")[:64]
             data = body.get("data")
@@ -498,7 +795,10 @@ def serve(bind, handler):
 
 
 def main_server():
+    global KEYS
     ensure_ca()
+    KEYS = KeyAgent()
+    threading.Thread(target=KEYS.relay, daemon=True).start()
     with Locked():
         st = read_state()
         st["name"] = NAME
@@ -525,6 +825,13 @@ def main_ctl(argv):
     sub.add_parser("ca")
     h = sub.add_parser("set-host")
     h.add_argument("host")
+    vi = sub.add_parser("vault-import", help="JSON {files:[{name,content}]} on stdin")
+    vi.add_argument("--source", default="host")
+    vi.add_argument("--by", default="host")
+    sub.add_parser("vault-list")
+    vr = sub.add_parser("vault-remove")
+    vr.add_argument("name")
+    vr.add_argument("--by", default="host")
     a = sub.add_parser("audit")
     a.add_argument("-n", type=int, default=50)
     args = p.parse_args(argv)
@@ -544,6 +851,15 @@ def main_ctl(argv):
             st["public_host"] = args.host.strip().rstrip(".")
             write_state(st)
         print(st["public_host"])
+    elif args.cmd == "vault-import":
+        files = json.load(sys.stdin).get("files")
+        print(json.dumps({"report": vault_import(files, args.source, f"host:{args.by}")}, indent=1))
+    elif args.cmd == "vault-list":
+        print(json.dumps(vault_view(), indent=1))
+    elif args.cmd == "vault-remove":
+        if not vault_remove(args.name, f"host:{args.by}"):
+            sys.exit(f"no such key or config: {args.name}")
+        print(json.dumps(vault_view(), indent=1))
     elif args.cmd == "audit":
         if AUDIT_FILE.exists():
             lines = AUDIT_FILE.read_text().splitlines()[-args.n:]

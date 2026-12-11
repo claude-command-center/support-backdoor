@@ -2,7 +2,9 @@
 #
 #  phone ──tailnet──▶ tailscale ─┬─ :443  → warden noVNC gate → noVNC (browser)              edge net (internal)
 #                                └─ :8443 → warden human UI  ───────────────▶ warden
-#  claude ── agent net ──▶ warden agent API (state, session request, SSH certs, audit)
+#  claude ── agent net ──▶ warden agent API (state, session request, SSH certs, vault, audit)
+#         ── sshagent volume ──▶ warden ssh-agent relay (vault keys, only during a session)
+#         ── host.cmdpost ──▶ the host's sshd (session certificate, after `cmdpost trust-host`)
 #                     └──▶ browser CDP (socat on the agent address only)
 name: cmdpost
 
@@ -70,6 +72,7 @@ services:
     volumes:
       - session:/run/cmdpost
       - warden-data:/data
+      - sshagent:/run/cmdpost-agent
     networks:
       edge: { ipv4_address: "${CMDPOST_EDGE_PREFIX:-172.29.10}.3" }
       agent: { ipv4_address: "${CMDPOST_AGENT_PREFIX:-172.29.20}.3" }
@@ -88,6 +91,9 @@ services:
       CMDPOST_WARDEN_URL: "http://${CMDPOST_AGENT_PREFIX:-172.29.20}.3:8090"
       CMDPOST_CDP_URL: "http://${CMDPOST_AGENT_PREFIX:-172.29.20}.2:9223"
       CMDPOST_PERMISSION_MODE: ${CMDPOST_PERMISSION_MODE:-default}
+      # Vault keys, usable only during a session (relay socket served by the warden)
+      SSH_AUTH_SOCK: /run/cmdpost-agent/agent.sock
+      CMDPOST_HOST_USER: ${CMDPOST_HOST_USER:-}
       # Optional OpenTelemetry export of Claude Code usage (see docs/telemetry.md)
       CLAUDE_CODE_ENABLE_TELEMETRY: ${CLAUDE_CODE_ENABLE_TELEMETRY:-0}
       OTEL_METRICS_EXPORTER: ${OTEL_METRICS_EXPORTER:-}
@@ -99,6 +105,11 @@ services:
       - claude-home:/home/agent
       - work:/work
       - session:/run/cmdpost:ro
+      - sshagent:/run/cmdpost-agent:ro
+      # Drop folder shared with the host (`cmdpost put` / `cmdpost get`)
+      - ${CMDPOST_SHARE_DIR:-./share}:/share
+    # The machine the box runs on, reachable over SSH with a session certificate (`cmdpost trust-host`)
+    extra_hosts: [ "host.cmdpost:host-gateway" ]
     networks:
       agent: { ipv4_address: "${CMDPOST_AGENT_PREFIX:-172.29.20}.4" }
 
@@ -115,4 +126,6 @@ volumes:
   claude-home:
   work:
   session:
+    driver_opts: { type: tmpfs, device: tmpfs, o: "uid=10001,gid=10001,mode=0755,size=1m" }
+  sshagent:
     driver_opts: { type: tmpfs, device: tmpfs, o: "uid=10001,gid=10001,mode=0755,size=1m" }

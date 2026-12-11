@@ -51,6 +51,13 @@
   <p class="muted">Sign in yourself (SSO / Microsoft Authenticator), then tell Claude "done" so it continues in the same browser.</p>
 </div>
 
+<div class="card">
+  <div class="muted">SSH vault</div>
+  <div id="vault" class="muted">…</div>
+  <p class="muted">Keys absorbed into the warden. Claude can <b>use</b> them (through an ssh-agent) only during a session and never reads them.
+  Add more from the host with <code>cmdpost absorb-ssh</code>, or ask Claude to absorb them.</p>
+</div>
+
 <script>
 const $ = (id) => document.getElementById(id);
 let state = null;
@@ -78,7 +85,28 @@ function render(s) {
   }
   $("browser").href = s.browser_url || "#";
 }
-async function refresh() { try { render(await call("api/state")); } catch (e) { $("status").textContent = e.message; } }
+function renderVault(v) {
+  const box = $("vault"); box.textContent = "";
+  if (!v.keys.length && !v.configs.length) { box.textContent = "Empty."; return; }
+  for (const k of v.keys) {
+    const row = document.createElement("div"); row.className = "row"; row.style.margin = "6px 0";
+    const t = document.createElement("div"); t.style.flex = "1";
+    t.innerHTML = "<b></b> <span></span><br><code></code>";
+    t.children[0].textContent = k.name; t.children[1].textContent = k.type + (k.comment ? " · " + k.comment : "");
+    t.children[3].textContent = k.fingerprint;
+    const b = document.createElement("button"); b.className = "ghost"; b.textContent = "Remove";
+    b.onclick = async () => { if (confirm("Remove " + k.name + " from the vault?")) renderVault(await call("api/vault/remove", { name: k.name })); };
+    row.append(t, b); box.append(row);
+  }
+  if (v.configs.length || v.known_hosts) {
+    const d = document.createElement("div"); d.style.marginTop = "6px";
+    d.textContent = v.configs.length + " ssh config file(s) · " + v.known_hosts + " known_hosts line(s)"; box.append(d);
+  }
+}
+async function refresh() {
+  try { render(await call("api/state")); } catch (e) { $("status").textContent = e.message; }
+  try { renderVault(await call("api/vault")); } catch (e) { $("vault").textContent = e.message; }
+}
 $("start").onclick = async () => render(await call("api/session/start", { hours: Number($("hours").value) }));
 $("stop").onclick = async () => render(await call("api/session/stop", {}));
 $("dismiss").onclick = async () => render(await call("api/request/dismiss", {}));

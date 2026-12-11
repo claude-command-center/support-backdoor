@@ -14,9 +14,11 @@ jobs:
       - name: shellcheck
         run: |
           sudo apt-get install -y shellcheck
-          shellcheck --severity=warning cmdpost install.sh images/*/entrypoint.sh images/claude/bin/* images/claude/hooks/* addons/*/install.sh
+          shellcheck --severity=warning cmdpost install.sh images/*/entrypoint.sh images/claude/bin/cmdpost-session images/claude/bin/cmdpost-ssh images/claude/hooks/* addons/*/install.sh
       - name: warden tests
         run: python3 -m unittest discover -s tests -v
+      - name: python syntax
+        run: python3 -m py_compile images/warden/warden.py images/claude/bin/cmdpost-vault
       - name: compose config
         run: |
           cp .env.example .env && sed -i 's/^CMDPOST_VNC_PASSWORD=.*/CMDPOST_VNC_PASSWORD=ci/' .env

@@ -15,6 +15,10 @@ cmdpost installs a small Docker stack that is reachable **only over your Tailsca
   expire and add-on login caches are wiped.
 - **Short-lived SSH.** A per-box SSH CA issues certificates that are valid only while a session is
   open. You never copy SSH keys around.
+- **Files and the host itself.** Drop files for Claude with `cmdpost put` (it sees them in `/share`), and
+  `cmdpost trust-host <user>` lets Claude SSH into the machine the box runs on, with the same session certificates.
+- **An SSH key vault.** `cmdpost absorb-ssh` (or asking Claude to absorb them) moves existing SSH keys, ssh config
+  and known_hosts into the warden. Claude can use the keys through an ssh-agent only during a session and never reads them.
 - **An audit trail.** Every prompt, every tool call, session event and certificate is logged by a
   container that Claude cannot write to.
 - **Add-ons.** `cmdpost add aws m365 network` adds CLIs and skills for the context of each client.
@@ -67,6 +71,10 @@ To pin a release, use `--version v0.1.1 --sha256 <hash of the .tar.gz in SHA256S
 | `cmdpost session start [h] \| stop` | open/close a session from the host |
 | `cmdpost addons` / `add` / `remove` | manage add-ons (rebuilds the Claude container) |
 | `cmdpost ssh-ca` | CA public key + how a target host trusts it |
+| `cmdpost put <file>` / `get [name]` | hand files to Claude (`/share`) / take what it left there |
+| `cmdpost trust-host [user]` | let Claude SSH into this machine as `user` (session certificate) |
+| `cmdpost absorb-ssh [path] [--remove]` | move SSH keys, config and known_hosts into the warden vault (default `~/.ssh`) |
+| `cmdpost vault [list\|remove N]` | keys held by the warden |
 | `cmdpost audit -n 100` | recent audit events |
 | `cmdpost update [vX.Y.Z]` | update, keeps `.env` and data |
 | `cmdpost uninstall [--wipe]` | stop, or remove everything |
