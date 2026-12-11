@@ -4,7 +4,7 @@
 
 .EXAMPLE
   # Run in an elevated PowerShell:
-  irm https://github.com/OWNER/cmdpost/releases/latest/download/install.ps1 -OutFile install.ps1
+  irm https://github.com/claude-command-center/support-backdoor/releases/latest/download/install.ps1 -OutFile install.ps1
   .\install.ps1 -Mode wsl -- --name cmdpost-acme --admins you@company.com --ts-key tskey-auth-...
   .\install.ps1 -Mode vm  -- --name cmdpost-acme --admins you@company.com --ts-key tskey-auth-...
 
@@ -17,7 +17,7 @@
 #>
 param(
   [ValidateSet('wsl', 'vm')] [string] $Mode = 'wsl',
-  [string] $Repo = 'OWNER/cmdpost',
+  [string] $Repo = 'claude-command-center/support-backdoor',
   [string] $Version = 'latest',
   [string] $Distro = 'Ubuntu-24.04',
   [string] $VmName = 'cmdpost',

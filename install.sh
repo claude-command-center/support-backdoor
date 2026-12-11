@@ -2,7 +2,7 @@
 # cmdpost installer: one command turns a Linux machine (or WSL2 / small VM) into a
 # command post you control from the Claude app, reachable only over Tailscale.
 #
-#   curl -fsSL https://github.com/OWNER/cmdpost/releases/latest/download/install.sh \
+#   curl -fsSL https://github.com/claude-command-center/support-backdoor/releases/latest/download/install.sh \
 #     | sudo sh -s -- --name cmdpost-acme --admins you@company.com --ts-key tskey-auth-...
 #
 # Options:
@@ -16,14 +16,14 @@
 #   --extensions id,id     browser extensions to force-install            [none]
 #   --version vX.Y.Z       release to install                             [latest]
 #   --sha256 HASH          expected sha256 of the release tarball (pin it)
-#   --repo OWNER/REPO      GitHub repo with the releases                  [OWNER/cmdpost]
+#   --repo OWNER/REPO      GitHub repo with the releases                  [claude-command-center/support-backdoor]
 #   --dir PATH             install directory                              [/opt/cmdpost]
 #   --source PATH          install from a local checkout instead of a release
 #   --no-start             install only, do not start
 #   --update               update an existing install (keeps .env and data)
 set -eu
 
-REPO="${CMDPOST_REPO:-OWNER/cmdpost}"
+REPO="${CMDPOST_REPO:-claude-command-center/support-backdoor}"
 DIR=/opt/cmdpost
 VERSION=latest
 NAME=""; ADMINS=""; TS_KEY="${TS_AUTHKEY:-}"; TAGS="tag:cmdpost"; TTL=4; PRINCIPALS=""; ADDONS=""; EXTENSIONS=""
