@@ -43,7 +43,7 @@ irm https://github.com/claude-command-center/support-backdoor/releases/latest/do
 .\install.ps1 -Mode wsl -- --name cmdpost-acme --admins you@company.com --ts-key tskey-auth-XXXX
 ```
 
-To pin a release, use `--version v0.1.0 --sha256 <hash from SHA256SUMS>`.
+To pin a release, use `--version v0.1.1 --sha256 <hash of the .tar.gz in SHA256SUMS>`.
 
 ### Before you start
 1. **Tailscale.** Create an auth key that is **tagged** (`tag:cmdpost`), pre-approved and single-use. Add ACLs
