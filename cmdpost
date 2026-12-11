@@ -7,6 +7,11 @@ ENV_FILE="$DIR/.env"
 VERSION="$(cat "$DIR/VERSION" 2>/dev/null || echo dev)"
 cd "$DIR"
 
+# .env is root-only (600): re-run as root instead of failing on "permission denied".
+case "${1:-}" in ""|-h|--help|help|version) ;; *)
+  if [ "$(id -u)" -ne 0 ]; then exec sudo -- "$(readlink -f "$0")" "$@"; fi ;;
+esac
+
 c_bold=$'\e[1m'; c_dim=$'\e[2m'; c_red=$'\e[31m'; c_grn=$'\e[32m'; c_amb=$'\e[33m'; c_off=$'\e[0m'
 [ -t 1 ] || { c_bold=; c_dim=; c_red=; c_grn=; c_amb=; c_off=; }
 say()  { printf '%s\n' "$*"; }
@@ -53,6 +58,12 @@ cmd_up() {
     if [ "$state" = "NeedsLogin" ] && [ -z "$(envget TS_AUTHKEY)" ]; then
       warn "Tailscale needs a login and there is no TS_AUTHKEY. Either set one in .env and run 'cmdpost up',"
       warn "or open the login URL from: cmdpost logs tailscale"
+      break
+    fi
+    if dc logs --tail 20 tailscale 2>/dev/null | grep -q "requested tags .* are invalid or not permitted"; then
+      warn "Tailscale rejected the tags ($(envget TS_EXTRA_ARGS | sed 's/--advertise-tags=//'))."
+      warn "In the Tailscale admin: Access controls -> add \"tagOwners\": {\"tag:cmdpost\": [\"autogroup:admin\"]},"
+      warn "then create a new auth key with that tag and run: cmdpost set-key tskey-auth-..."
       break
     fi
     sleep 2
@@ -197,6 +208,7 @@ usage() {
 ${c_bold}cmdpost${c_off} $VERSION - a command post you control from the Claude app
 
   up                     build/start the box (first run joins the tailnet)
+  set-key KEY            save a new Tailscale auth key and join the tailnet
   down | restart         stop / restart all services
   status                 services, tailnet, Claude login, session, add-ons
   url                    warden + browser URLs on the tailnet
@@ -219,6 +231,7 @@ main() {
   local cmd="${1:-help}"; shift || true
   case "$cmd" in
     up) cmd_up ;;
+    set-key) need_env; [ -n "${1:-}" ] || die "usage: cmdpost set-key tskey-auth-..."; envset TS_AUTHKEY "$1"; ok "auth key saved"; cmd_up ;;
     down) need_env; dc down ;;
     restart) need_env; dc restart ;;
     status) cmd_status ;;
