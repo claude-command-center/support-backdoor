@@ -58,7 +58,7 @@ start_chrome() {
   if [ "$sid" != "$profile_session" ]; then rm -rf "$PROFILE"; profile_session="$sid"; fi
   mkdir -p "$PROFILE"
   sandbox=""
-  [ "${CMDPOST_BROWSER_NO_SANDBOX:-1}" = "1" ] && sandbox="--no-sandbox"
+  [ "${CMDPOST_BROWSER_NO_SANDBOX:-1}" = "1" ] && sandbox="--no-sandbox --test-type"  # --test-type: no "unsupported flag" bar
   # shellcheck disable=SC2086
   chromium $sandbox --user-data-dir="$PROFILE" --no-first-run --no-default-browser-check \
     --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 \

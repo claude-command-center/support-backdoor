@@ -54,6 +54,8 @@ VNC_UPSTREAM = os.environ.get("WARDEN_VNC_UPSTREAM", "")    # browser websockify
 BROWSER_PORT = os.environ.get("CMDPOST_BROWSER_PORT", "443")
 WARDEN_PORT = os.environ.get("CMDPOST_WARDEN_PORT", "8443")
 
+MOBILE_RE = re.compile(r"Mobi|Android|iPhone|iPod")
+VIEWPORT_RE = re.compile(rb'<meta name="viewport"[^>]*>')
 PUBKEY_RE = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa) [A-Za-z0-9+/=]{40,1200}( [^\n]{0,200})?$")
 PRINCIPAL_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$", re.I)
 
@@ -355,6 +357,8 @@ class VncGate(Base):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if self.command == "GET" and self.path.split("?")[0] in ("/vnc.html", "/index.html"):
+            return self.send_vnc_page()
         upgrade = "websocket" in (self.headers.get("Upgrade") or "").lower()
         host, port = VNC_UPSTREAM.rsplit(":", 1)
         try:
@@ -378,6 +382,31 @@ class VncGate(Base):
         self.pipe(up, watch_session=upgrade)
         if upgrade:
             audit("gate", "vnc_closed", by=user)
+
+    def send_vnc_page(self):
+        """noVNC's page, never cached. On phones it is laid out 500 px wide (the phone scales it to
+        fit): Chromium windows can't be narrower than ~500 px, so with resize=remote the remote
+        screen a phone asks for is then never narrower than the browser window."""
+        import http.client
+        host, port = VNC_UPSTREAM.rsplit(":", 1)
+        try:
+            c = http.client.HTTPConnection(host, int(port), timeout=10)
+            c.request("GET", "/vnc.html")
+            r = c.getresponse()
+            body = r.read()
+            c.close()
+        except OSError as e:
+            return self.deny(502, "Browser not reachable", str(e))
+        if r.status != 200:
+            return self.deny(502, "Browser not reachable", f"noVNC answered {r.status}")
+        if MOBILE_RE.search(self.headers.get("User-Agent") or ""):
+            body = VIEWPORT_RE.sub(b'<meta name="viewport" content="width=500, user-scalable=no">', body, count=1)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
 
     def pipe(self, up, watch_session):
         down = self.connection

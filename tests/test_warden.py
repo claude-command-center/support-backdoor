@@ -35,6 +35,9 @@ class FakeNoVNC(BaseHTTPRequestHandler):
     def do_GET(self):
         FakeNoVNC.seen.append(dict(self.headers.items()))
         body = b"novnc:" + self.path.encode()
+        if self.path == "/vnc.html":
+            body = b'<head><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>'
+
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -153,8 +156,10 @@ class WardenTest(unittest.TestCase):
         for e in ("warden_start", "session_requested", "session_start", "ssh_cert_issued", "tool_use"):
             self.assertIn(e, events)
 
-    def vnc(self, path, user="boss@example.com"):
+    def vnc(self, path, user="boss@example.com", ua=None):
         h = {"Tailscale-User-Login": user} if user else {}
+        if ua:
+            h["User-Agent"] = ua
         r = urllib.request.Request(f"http://127.0.0.1:{self.vport}{path}", headers=h)
 
         class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -181,6 +186,12 @@ class WardenTest(unittest.TestCase):
         fwd = {k.lower(): v for k, v in FakeNoVNC.seen[-1].items()}
         self.assertNotIn("tailscale-user-login", fwd)
         self.assertEqual(fwd.get("connection"), "close")
+        code, body, hdr = self.vnc("/vnc.html?autoconnect=true", ua="Mozilla/5.0 (Linux; Android 14) Mobile Safari")
+        self.assertEqual(code, 200)
+        self.assertIn("width=500", body)
+        self.assertEqual(hdr["Cache-Control"], "no-store")
+        code, body, _ = self.vnc("/vnc.html", ua="Mozilla/5.0 (X11; Linux x86_64) Chrome/140")
+        self.assertIn("width=device-width", body)
         self.ctl("stop")
         self.assertEqual(self.vnc("/app/ui.js")[0], 423)
         events = [json.loads(l)["event"] for l in self.ctl("audit", "-n", "500").splitlines()]
