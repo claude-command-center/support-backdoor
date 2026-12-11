@@ -14,8 +14,9 @@ RUN apt-get update \
       /etc/xdg/openbox/rc.xml \
  && grep -q 'class="Chromium"' /etc/xdg/openbox/rc.xml
 COPY entrypoint.sh /usr/local/bin/cmdpost-browser
+COPY mobile-mode.py /usr/local/bin/cmdpost-mobile-mode
 COPY policies.json /etc/chromium/policies/managed/cmdpost.json
-RUN chmod 755 /usr/local/bin/cmdpost-browser && chmod 777 /etc/chromium/policies/managed
+RUN chmod 755 /usr/local/bin/cmdpost-browser /usr/local/bin/cmdpost-mobile-mode && chmod 777 /etc/chromium/policies/managed
 USER browser
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["/usr/local/bin/cmdpost-browser"]

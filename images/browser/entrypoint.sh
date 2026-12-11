@@ -32,6 +32,9 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S /tmp/.X11-unix/X1 ] && break; sleep 0.5; 
 openbox >/dev/null 2>&1 &
 
 websockify --web /usr/share/novnc "${EDGE_IP}:6080" 127.0.0.1:5900 >/dev/null 2>&1 &
+# Phone mode: a narrow remote screen (phone viewer) makes every tab present itself as an Android
+# phone with touch; a wide one goes back to desktop. Set CMDPOST_MOBILE_MODE=0 to turn it off.
+[ "${CMDPOST_MOBILE_MODE:-1}" = "1" ] && /usr/local/bin/cmdpost-mobile-mode >/tmp/mobile-mode.log 2>&1 &
 # CDP for Claude, only on the agent network address (not on the tailnet, not on the edge network).
 socat "TCP-LISTEN:9223,bind=${AGENT_IP},fork,reuseaddr" TCP:127.0.0.1:9222 &
 

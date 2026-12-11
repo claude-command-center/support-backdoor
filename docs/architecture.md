@@ -3,7 +3,7 @@
 | Service | Network | Purpose |
 |---|---|---|
 | `tailscale` | shares the browser netns | The only way in. Uses `tailscale serve` to publish :443 (noVNC through the warden gate) and :8443 (warden) over HTTPS on the tailnet. Runs in userspace mode, with no `NET_ADMIN`. |
-| `browser` | edge (.2) + agent (.2), owns the netns | Xvnc (TigerVNC, localhost, resizable by the viewer) + Chromium + websockify/noVNC (edge address :6080, reached only by the warden gate). A `socat` relay exposes CDP **only** on the agent-network address. Chromium runs only during a session, with a fresh profile in tmpfs. |
+| `browser` | edge (.2) + agent (.2), owns the netns | Xvnc (TigerVNC, localhost, resizable by the viewer) + Chromium + phone mode (narrow screen → Android UA + touch over CDP) + websockify/noVNC (edge address :6080, reached only by the warden gate). A `socat` relay exposes CDP **only** on the agent-network address. Chromium runs only during a session, with a fresh profile in tmpfs. |
 | `warden` | edge (.3) + agent (.3) | Session gate, SSH CA and audit log. Its human API listens only on the edge network and accepts requests only from the tailscale proxy, with a `Tailscale-User-Login` that is in `CMDPOST_ADMINS`. Its agent API listens only on the agent network. |
 | `claude` | agent (.4) | Claude Code + `claude remote-control` in tmux, Playwright MCP (CDP), helpers `cmdpost-session` / `cmdpost-ssh`, audit hooks in managed settings, and add-ons. |
 
