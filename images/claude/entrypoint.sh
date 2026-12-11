@@ -61,7 +61,11 @@ while true; do
   if ! tmux has-session -t rc 2>/dev/null; then
     echo "claude: starting Remote Control as \"$NAME\""
     tmux new-session -d -s rc -x 200 -y 50 \
-      "cd /work && claude remote-control --name '$NAME' --permission-mode '${CMDPOST_PERMISSION_MODE:-default}' 2>&1 | tee -a /tmp/remote-control.log"
+      "cd /work && claude remote-control --name '$NAME' --permission-mode '${CMDPOST_PERMISSION_MODE:-default}' --spawn=same-dir 2>&1 | tee -a /tmp/remote-control.log"
   fi
-  sleep 10
+  # First start asks "Enable Remote Control? (y/n)" once: the box exists to run it, so answer yes.
+  if tmux capture-pane -p -t rc 2>/dev/null | tail -3 | grep -q 'Enable Remote Control? (y/n) *$'; then
+    tmux send-keys -t rc y Enter
+  fi
+  sleep 3
 done
