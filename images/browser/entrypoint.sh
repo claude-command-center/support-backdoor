@@ -21,14 +21,16 @@ if [ -n "${CMDPOST_BROWSER_EXTENSIONS:-}" ]; then
 fi
 
 mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix 2>/dev/null || true
-Xvfb :1 -screen 0 "${W}x${H}x24" -nolisten tcp &
-sleep 1
+EDGE_IP="${CMDPOST_BROWSER_EDGE_IP:?set CMDPOST_BROWSER_EDGE_IP}"
+# Display + VNC server in one (TigerVNC): the viewer may resize the screen (noVNC resize=remote),
+# so a phone gets a phone-sized desktop instead of a shrunken PC screen. No VNC password: it listens
+# on localhost only, and noVNC only on the internal edge network, where the warden's gate is the one
+# way in (Tailscale identity in CMDPOST_ADMINS + active session).
+Xvnc :1 -geometry "${W}x${H}" -depth 24 -localhost -rfbport 5900 -SecurityTypes None \
+  -AcceptSetDesktopSize=1 -AlwaysShared -nolisten tcp >/tmp/xvnc.log 2>&1 &
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S /tmp/.X11-unix/X1 ] && break; sleep 0.5; done
 openbox >/dev/null 2>&1 &
 
-EDGE_IP="${CMDPOST_BROWSER_EDGE_IP:?set CMDPOST_BROWSER_EDGE_IP}"
-# No VNC password: x11vnc listens on localhost only, and noVNC only on the internal edge network,
-# where the warden's gate is the one way in (Tailscale identity in CMDPOST_ADMINS + active session).
-x11vnc -display :1 -nopw -localhost -forever -shared -quiet -noxdamage -rfbport 5900 >/dev/null 2>&1 &
 websockify --web /usr/share/novnc "${EDGE_IP}:6080" 127.0.0.1:5900 >/dev/null 2>&1 &
 # CDP for Claude, only on the agent network address (not on the tailnet, not on the edge network).
 socat "TCP-LISTEN:9223,bind=${AGENT_IP},fork,reuseaddr" TCP:127.0.0.1:9222 &
@@ -60,7 +62,7 @@ start_chrome() {
   # shellcheck disable=SC2086
   chromium $sandbox --user-data-dir="$PROFILE" --no-first-run --no-default-browser-check \
     --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 \
-    --window-position=0,0 --window-size="${W},${H}" --start-maximized \
+    --window-position=0,0 --start-maximized \
     --disable-dev-shm-usage --password-store=basic --disable-features=Translate \
     ${CMDPOST_BROWSER_FLAGS:-} "${CMDPOST_BROWSER_HOME:-about:blank}" >/tmp/chromium.log 2>&1 &
   chrome_pid=$!

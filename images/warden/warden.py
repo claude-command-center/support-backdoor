@@ -348,7 +348,10 @@ class VncGate(Base):
             return
         if self.command == "GET" and self.path == "/":
             self.send_response(302)
-            self.send_header("Location", "/vnc.html?autoconnect=true&resize=scale&reconnect=true")
+            # resize=remote: the remote screen takes the viewer's size (a phone gets a phone-sized
+            # desktop, so pages use their mobile layout); the control bar stays hidden at the side.
+            self.send_header("Location", "/vnc.html?autoconnect=true&resize=remote&reconnect=true"
+                                         "&show_dot=true")
             self.send_header("Content-Length", "0")
             self.end_headers()
             return

@@ -174,7 +174,7 @@ class WardenTest(unittest.TestCase):
         self.ctl("start", "--hours", "1")
         code, _, hdr = self.vnc("/")
         self.assertEqual(code, 302)
-        self.assertIn("autoconnect=true", hdr["Location"])
+        self.assertIn("resize=remote", hdr["Location"])
         FakeNoVNC.seen.clear()
         code, body, _ = self.vnc("/app/ui.js")
         self.assertEqual((code, body), (200, "novnc:/app/ui.js"))
