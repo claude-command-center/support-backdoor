@@ -13,7 +13,7 @@ jobs:
         run: |
           v="${GITHUB_REF_NAME}"
           git archive --format=tar.gz --prefix="cmdpost-$v/" -o "cmdpost-$v.tar.gz" HEAD
-          cp install.sh windows/install.ps1 .
+          cp windows/install.ps1 .
           sha256sum "cmdpost-$v.tar.gz" install.sh install.ps1 > SHA256SUMS
           cat SHA256SUMS
       - name: publish
